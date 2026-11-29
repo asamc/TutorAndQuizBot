@@ -14,7 +14,7 @@ The UI passes **file bytes and the original filename**, and nothing else.
 
 Ingest performs **every write under `data/`**. The UI never touches the filesystem.
 
-This is worth stating because the obvious Streamlit idiom is for the UI to save the upload itself. Two reasons not to:
+This is worth stating because the obvious UI idiom is to save the upload somewhere first and hand ingest a path. Two reasons not to:
 
 - TUT-51 requires the file to land only in `data/documents/`.
 - Keeping all `data/` writes inside one module means the R2 filesystem-permission and gitignore story can be audited in one place rather than across two.
@@ -101,7 +101,7 @@ Every run ends in exactly one of these. Each needs different UI treatment, so th
 |---|---|---|
 | `indexed` | Success | Confirm document name and chunk count |
 | `already_indexed` | Same document ingested previously | **Not an error.** TUT-19 forbids duplicates on re-ingest |
-| `rejected_type` | Not PDF, DOCX or TXT | Rejection, state the accepted types |
+| `rejected_type` | Not PDF or TXT (DOCX is not accepted) | Rejection, state the accepted types |
 | `rejected_size` | Over the 50 MB cap | Rejection, state the limit |
 | `rejected_content_mismatch` | Extension disagrees with actual content | Rejection, no file internals |
 | `parse_failed` | Text extraction failed | Show `message` only |
@@ -146,7 +146,7 @@ so the outcome deliberately does not encode it twice.
 
 **50 MB.** Image-heavy slide decks commonly run 10 to 30 MB, so this accepts normal course material while preventing one upload from stalling CPU-only embedding.
 
-Set `server.maxUploadSize = 50` in `.streamlit/config.toml` so the browser rejects oversized files early with a usable message. Ingest still enforces the cap itself — the caller is never trusted — so `rejected_size` remains reachable.
+The desktop UI (`ui/main.py`, PySide6) checks the file size before reading it, so an oversized file is refused early with a usable message. Ingest still enforces the cap itself — the caller is never trusted — so `rejected_size` remains reachable.
 
 ## 6. Open Items
 

@@ -518,6 +518,26 @@ def test_runtime_errors_become_our_own_messages(exc, expected):
     assert str(excinfo.value) == expected
 
 
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        (_FakeResponseError(404), MESSAGE_MODEL_MISSING),
+        (ConnectionError("refused"), MESSAGE_UNAVAILABLE),
+        (RuntimeError("something else"), MESSAGE_FAILED),
+        (_FakeResponseError(400), MESSAGE_FAILED),
+    ],
+)
+def test_spec_errors_are_classified_like_embed_errors(exc, expected):
+    """Ollama being down used to surface as 'model not installed', sending the
+    user to `ollama pull` when the fix was to start the service. spec() is the
+    first call an ingest makes, so this is the message a user actually sees."""
+    backend = OllamaBackend(model="fake-embed", client=_FakeClient(show_exc=exc))
+    with pytest.raises(EmbeddingFailed) as excinfo:
+        backend.spec()
+    assert str(excinfo.value) == expected
+    assert type(excinfo.value) is EmbeddingFailed, "a 400 from show is not a long page"
+
+
 def test_a_400_becomes_input_too_long_specifically():
     """Measured: truncate=False turns an over-long input into exactly this."""
     backend = OllamaBackend(

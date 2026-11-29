@@ -43,7 +43,7 @@ Every module in the table is implemented. The pattern list belongs in `security/
 
 **`ingest/pipeline.py` is the orchestrator**, and `ingest_document()` in it is the entry point the interface doc publishes. Every stage now exists, so `indexed` is a claim the pipeline can honestly make. It owns the whole document lifecycle — `ingest_document()`, `delete_document()`, `verify()` and `reindex_pending()`.
 
-`ingest/cli.py` is a *caller* of it, not a second implementation. Three jobs: read bytes off disk, drive the generator, render each `Progress` and the one `Result` as text. That is deliberately the same job a Streamlit page will do, which means the contract is exercised by a real consumer before the UI exists:
+`ingest/cli.py` is a *caller* of it, not a second implementation. Three jobs: read bytes off disk, drive the generator, render each `Progress` and the one `Result` as text. That is deliberately the same job the desktop UI (`ui/main.py`) does, which meant the contract was exercised by a real consumer before the UI existed:
 
 ```
 uv run python -m ingest.cli data/documents/Lecture_1_slides.pdf   # ingest
@@ -176,7 +176,7 @@ The four real leak paths in ingest:
 
 A gate that fails open is worse than no gate, because it produces the belief that screening ran when it silently did not.
 
-Related: enforce the 50 MB cap in `validator.py` even though Streamlit also caps it. The UI is not a trust boundary, and CLI ingestion for testing bypasses it entirely.
+Related: enforce the 50 MB cap in `validator.py` even though the desktop UI also checks it. The UI is not a trust boundary, and CLI ingestion for testing bypasses it entirely.
 
 ## 5. Empty Pages and the Silent Failure
 

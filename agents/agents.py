@@ -1,30 +1,30 @@
 """
 TutorBot + QuizBot: local document-grounded study assistant using Ollama.
 
-Install:
-    pip install ollama pypdf python-docx
+StudyAssistant is the API the desktop UI (ui/main.py) calls; main() below is a
+terminal front end over the same objects.
 
-Make sure Ollama is running, then pull the models (defaults shown):
+Setup is in SETUP.md (`uv sync`, then pull the models, defaults shown):
     ollama pull llama3.2:3b
     ollama pull nomic-embed-text
 
-Run:
-    python agents.py notes.pdf chapter1.txt slides.docx
-
-You can also pass filenames interactively:
-    python study_bots.py
-    add notes.pdf chapter1.txt
+Run from the repo root, because the index path is relative:
+    uv run python -m agents.agents notes.pdf chapter1.txt
 
 Commands in the interactive session:
     tutor <question>       Ask TutorBot for an explanation.
     quiz [topic]           Ask QuizBot to create a quiz.
     ask <question>         Ask both bots the same question.
-    add <files...>         Ingest more files into the current session.
-    sources                List ingested files.
+    add <files...>         Ingest more files (PDF or TXT).
+    sources                List indexed documents.
     help                   Show commands.
     quit                   Exit.
 
-The document index is held in memory for the duration of this program.
+Every upload goes through ingest_document(), which validates, screens, embeds
+and writes to the persistent index in data/index/. Retrieval reads that index,
+so documents ingested in an earlier session, or by `python -m ingest.cli`, are
+available here, and anything the pipeline refused never is. Each answer ends
+with a Sources list built from the retrieved chunks, not from the model.
 """
 
 from __future__ import annotations
@@ -185,8 +185,17 @@ class KnowledgeBase:
             names.append(entry["document_name"] if entry else f"(unrecorded {doc_id[:12]})")
         return sorted(names, key=str.lower)
 
+    def add_documents(self, documents: Iterable[tuple[str, bytes]]) -> list[str]:
+        """Ingest (filename, bytes) pairs; return one display line per document.
+
+        The upload path for front ends that already hold the bytes. Nothing is
+        written here: the pipeline validates in memory and makes the only copy,
+        under data/documents/, after the document passes.
+        """
+        return [describe(self.ingest(data, filename)) for filename, data in documents]
+
     def add_files(self, filenames: Iterable[str]) -> list[str]:
-        """Ingest each file; return one display line per file."""
+        """Read each file from disk and ingest it; one display line per file."""
         lines = []
         for filename in filenames:
             path = Path(filename).expanduser()
@@ -334,8 +343,12 @@ class StudyAssistant:
         )
         return self.quiz.ask(prompt)
 
+    def add_documents(self, documents: Iterable[tuple[str, bytes]]) -> list[str]:
+        """Ingest uploads already in memory, as (filename, bytes) pairs."""
+        return self.knowledge.add_documents(documents)
+
     def add_files(self, filenames: Iterable[str]) -> list[str]:
-        """Run the document-ingestion command."""
+        """Ingest files from disk by path."""
         return self.knowledge.add_files(filenames)
 
     def list_sources(self) -> list[str]:
@@ -358,7 +371,7 @@ def ask_and_print(bot: StudyBot, prompt: str) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description="Chat with TutorBot and QuizBot over your files.")
-    parser.add_argument("files", nargs="*", help="Files to ingest (TXT, Markdown, PDF, DOCX, and code/text files)")
+    parser.add_argument("files", nargs="*", help="Files to ingest (PDF or TXT)")
     parser.add_argument("--model", default=os.getenv("OLLAMA_CHAT_MODEL", "llama3.2:3b"),
                         help="Ollama chat model (default: llama3.2:3b)")
     parser.add_argument("--embedding-model", default=os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text"),

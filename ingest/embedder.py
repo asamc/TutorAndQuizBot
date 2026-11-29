@@ -95,20 +95,37 @@ class Backend(Protocol):
     def embed(self, texts: list[str]) -> list[list[float]]: ...
 
 
-def _guarded(call: Callable[[], object], message: str) -> object:
-    """Run `call`, turning any exception into EmbeddingFailed.
+def _runtime_failure(exc: Exception, sends_input: bool) -> EmbeddingFailed:
+    """Our own exception for a runtime error, chosen by its type and status.
+
+    Only the type and status code are read; the library's message is dropped.
+    Returns rather than raises, so the caller raises outside its except block.
+    """
+    if isinstance(exc, ConnectionError):
+        # ollama raises the builtin for a refused loopback connection.
+        return EmbeddingFailed(MESSAGE_UNAVAILABLE)
+    status = getattr(exc, "status_code", None)
+    if status == 400 and sends_input:
+        # Only an over-long input can produce a 400 from embed.
+        return InputTooLong(MESSAGE_TOO_LONG)
+    if status == 404:
+        return EmbeddingFailed(MESSAGE_MODEL_MISSING)
+    return EmbeddingFailed(MESSAGE_FAILED)
+
+
+def _guarded(call: Callable[[], object], sends_input: bool = False) -> object:
+    """Run `call`, turning any exception into this module's types.
 
     The raise happens after the except block exits, deliberately. `raise X from
     None` only hides the chained exception from display -- it stays on
     __context__, where anything walking the chain prints what it quoted.
     """
-    failed = False
+    failure = None
     try:
         return call()
-    except Exception:
-        failed = True
-    if failed:
-        raise EmbeddingFailed(message)
+    except Exception as exc:
+        failure = _runtime_failure(exc, sends_input)
+    raise failure
 
 
 class OllamaBackend:
@@ -132,7 +149,7 @@ class OllamaBackend:
         if self._spec is not None:
             return self._spec
 
-        info = _guarded(lambda: self._client.show(self.model), MESSAGE_MODEL_MISSING)
+        info = _guarded(lambda: self._client.show(self.model))
         model_info = _lookup(info, "modelinfo") or _lookup(info, "model_info") or {}
 
         # Keys are family-prefixed, e.g. "nomic-bert.embedding_length", so match
@@ -175,31 +192,11 @@ class OllamaBackend:
         silently embedded in part. The status code is read off the error to
         classify it; the error itself is never logged or chained.
         """
-        status = None
-        unavailable = False
-        failed = False
-        try:
-            response = self._client.embed(
-                model=self.model, input=texts, truncate=False
-            )
-            return list(_lookup(response, "embeddings") or [])
-        except ConnectionError:
-            # ollama raises the builtin for a refused loopback connection.
-            unavailable = True
-            failed = True
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            failed = True
-
-        if failed:
-            if unavailable:
-                raise EmbeddingFailed(MESSAGE_UNAVAILABLE)
-            if status == 400:
-                # Only an over-long input can produce a 400 here.
-                raise InputTooLong(MESSAGE_TOO_LONG)
-            if status == 404:
-                raise EmbeddingFailed(MESSAGE_MODEL_MISSING)
-            raise EmbeddingFailed(MESSAGE_FAILED)
+        response = _guarded(
+            lambda: self._client.embed(model=self.model, input=texts, truncate=False),
+            sends_input=True,
+        )
+        return list(_lookup(response, "embeddings") or [])
 
 
 class Embedder:

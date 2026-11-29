@@ -77,14 +77,15 @@ TutorAndQuizBot/
 - **[uv](https://docs.astral.sh/uv/)** for environment management
 - **[Ollama](https://ollama.com)** as the local model runtime
 - **`llama3.2:3b`** — one model serves both agents via separate prompt profiles
+- **`nomic-embed-text`** — embeddings, used by ingest and by every query
 
 Versions are pinned in `pyproject.toml` and `uv.lock`. A pip-compatible `requirements.txt` is
 exported from the lockfile for anyone not using uv.
 
 The vector store (`faiss-cpu`) is a default dependency: the pipeline cannot finish an ingest without
 it. Embeddings come from `nomic-embed-text` through Ollama rather than a second Python inference
-stack, so `sentence-transformers` and `torch` are no longer dependencies at all (TUT-66). Streamlit
-is declared as the `ui` extra and **not installed by default**; see [SETUP.md](SETUP.md).
+stack, so `sentence-transformers` and `torch` are no longer dependencies at all (TUT-66). The desktop
+UI uses `pyside6-essentials`, also a default dependency; see [SETUP.md](SETUP.md).
 
 ## Setup and usage
 
@@ -111,45 +112,7 @@ pragma rather than disabling the hook.
 The local hook is opt-in by nature, so it is a convenience, not the enforcement point — CI re-runs a
 secret scan over the full history on every push, and that is what gates a merge.
 
-### 3. Install Ollama and pull the model and embedding
-
-| OS | Command |
-|---|---|
-| Linux | `curl -fsSL https://ollama.com/install.sh \| sh` |
-| macOS | `brew install ollama` |
-| Windows | Installer from [ollama.com/download](https://ollama.com/download) |
-
-```bash
-ollama pull llama3.2:3b
-```
-
-```bash
-ollama pull nomic-embed-text
-```
-
-### 4. Verify your environment
-
-Run each of these and check the result. No application code is needed.
-
-| # | Command | Expected |
-|---|---|---|
-| 1 | `uv --version` | 0.13 or newer |
-| 2 | `uv run python -V` | `Python 3.12.x` |
-| 3 | `ollama --version` | 0.40 or newer |
-| 4 | `ollama list` | `llama3.2:3b` is listed |
-| 5 | `ollama run llama3.2:3b "In one sentence: what does TLS protect?"` | A coherent sentence about TLS |
-
-**6. Confirm Ollama is bound to loopback only.** This is the one check whose command differs per OS.
-The result must show `127.0.0.1`, never `0.0.0.0` — otherwise the model is reachable from your
-network, which breaks the trust boundary in the threat model.
-
-| OS | Command |
-|---|---|
-| Linux | `ss -tln \| grep 11434` |
-| macOS | `lsof -iTCP:11434 -sTCP:LISTEN` |
-| Windows | `netstat -an \| findstr 11434` |
-
-### Measured baseline
+## Measured baseline
 
 On the reference machine (15 GiB RAM, Intel Arc integrated graphics, no CUDA, CPU inference):
 
@@ -163,16 +126,22 @@ Expect slower results on a machine with fewer cores, and faster on Apple Silicon
 
 ## Usage
 
-1. Navigate to the root dir of the project
-2. run python -m ui.main
-3. Use the UI to ingest files and query quiz or tutor bot
+1. Navigate to the root dir of the project (the index path is relative)
+2. Run `uv run python -m ui.main`
+3. Use the UI to ingest files and query the quiz or tutor bot
 
 ## Security Notes
 
-- Nothing reaches the network. Ollama binds to `127.0.0.1` and no component makes outbound calls.
-- The index is encrypted at rest and unlocked only while the application runs.
-- Document SHA-256 hashes are recorded at ingest and checked on load to detect tampering.
-- The index encryption key lives in the OS keychain and is never committed.
+- Nothing reaches the network. Ollama binds to `127.0.0.1` (SETUP.md section 4 shows how to
+  confirm it) and no component makes outbound calls.
+- Every upload is validated, then screened for prompt injection, before anything is indexed. A
+  flagged document is never stored, so retrieval cannot return it.
+- Document SHA-256 hashes are recorded at ingest. They are re-checked when the same document is
+  uploaded again and by `uv run python -m ingest.cli --verify`, not on every load.
+- **The index is not yet encrypted at rest** (TUT-49). `ingest/index.py` sends all persistence
+  through two seams so encryption can wrap them, and `keyring` and `cryptography` are already
+  dependencies, but the encryption itself is not written. Until it is, `data/index/` holds
+  document text in plaintext and is protected only by file permissions and `.gitignore`.
 
 ## Status
 
@@ -185,7 +154,8 @@ semester ingests in about 17 seconds and retrieves with citations down to the sl
 The agents (`agents/agents.py`) retrieve from the persistent index and ingest only through
 `ingest_document()`, and every answer ends with a Sources list built from what was retrieved. The
 desktop UI (`ui/main.py`) shows a thinking indicator and quits cleanly on Ctrl+C, SIGTERM or
-`exit`. Still to come: see below, plus encryption at rest for the index.
+`exit`. `tests/test_agents.py` covers that wiring without needing Ollama. Still to come: see below,
+plus encryption at rest for the index.
 
 ## Resuming on a new machine
 
@@ -217,26 +187,17 @@ Work in progress is on the `Embedding/Wiring` branch.
 
 ### Next steps
 
-- [ ] **Fix the misleading "model not installed" error when Ollama is down.**
-  `OllamaBackend.spec()` in `ingest/embedder.py` treats a refused connection as a missing model.
-  Classify `ConnectionError` the way `embed()` already does, and add a test to `tests/test_embedder.py`.
-- [ ] **Add tests for the agents** in `tests/test_agents.py`. Reuse `FakeBackend` from
-  `tests/test_orchestrator.py` and stub `ollama.chat`. Cover:
-  - no index gives no passages
-  - an uploaded file is cited
-  - a refused file is not retrievable
-  - the index survives a restart
-  - a spec mismatch raises `IndexFailed`
-  - `list_sources()` shows only indexed documents
-- [ ] **Silence the `RuntimeWarning` on `python -m agents.agents`:** make the import in
-  `agents/__init__.py` lazy.
-- [ ] **Optional, check with Asa first:** have the UI pass upload bytes straight to the pipeline
-  instead of writing `uploaded_documents/`, and drop `.docx` from the file dialog, since the
-  pipeline rejects DOCX.
-- [ ] **Docs:**
-  - update the `agents/agents.py` module docstring
-  - replace the "Streamlit UI" mentions in `docs/`, since the UI is PySide6
-  - add the `libxcb-cursor0` note to SETUP.md
+- [x] **Fix the misleading "model not installed" error when Ollama is down.** `spec()` and
+  `embed()` now share one classifier in `ingest/embedder.py`.
+- [x] **Add tests for the agents** in `tests/test_agents.py`.
+- [x] **Silence the `RuntimeWarning` on `python -m agents.agents`:** `agents/__init__.py` imports lazily.
+- [x] **The UI passes upload bytes straight to the pipeline** through `StudyAssistant.add_documents()`
+  and no longer writes `uploaded_documents/`. The file dialog takes its types and size cap from
+  `ingest/validator.py`, so `.docx` is gone from it. Anyone with an old `uploaded_documents/` folder
+  can delete it; it is still gitignored.
+- [x] **Docs:** `agents/agents.py` docstring, Streamlit mentions in `docs/`, the `libxcb-cursor0`
+  note and the `nomic-embed-text` pull in SETUP.md, and the README's encryption claim.
+- [ ] **Encryption at rest for the index** (TUT-49).
 - [ ] **Open a PR** from `Embedding/Wiring` into `main`.
 
 ## Team Contributions

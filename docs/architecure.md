@@ -218,7 +218,7 @@ roughly 375 tokens, so that guess stands with ~5.5× headroom and does not need 
 
 Consequence for the `ml` extra: `sentence-transformers` and `torch` are no longer needed and should come
 out, leaving `faiss-cpu` and `streamlit`. That is a dependency change, tracked on TUT-66 rather than
-done here.
+done here. (Since done: TUT-66 removed both, and `streamlit` went later when the UI became PySide6.)
 
 ### 5.2 Still open
 

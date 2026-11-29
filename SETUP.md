@@ -47,6 +47,15 @@ core Qt modules only (QtCore, QtGui, QtWidgets), without the WebEngine, PDF and 
 the full `pyside6` package pulls in. It replaces the `ui` extra, which only ever held `streamlit`
 and was never used.
 
+**Linux only:** Qt needs one system library that pip cannot install. Without it the UI fails with
+"Could not load the Qt platform plugin xcb":
+
+```bash
+sudo apt install libxcb-cursor0
+```
+
+Alternatively, on a Wayland desktop, launch with `QT_QPA_PLATFORM=wayland uv run python -m ui.main`.
+
 ### Without uv
 
 ```bash
@@ -120,9 +129,10 @@ and that is what gates a merge.
 
 ---
 
-## 3. Ollama and the model
+## 3. Ollama and the models
 
-Needed for the agents, **not** for ingest.
+Needed for both ingest and the agents: ingest embeds every page through Ollama, so without it an
+upload ends in `indexing_failed`.
 
 | OS | Command |
 |---|---|
@@ -131,10 +141,9 @@ Needed for the agents, **not** for ingest.
 | Windows | Installer from [ollama.com/download](https://ollama.com/download) |
 
 ```bash
-ollama pull llama3.2:3b
+ollama pull llama3.2:3b        # chat: one model serves both agents via separate prompt profiles (TUT-57)
+ollama pull nomic-embed-text   # embeddings: used by ingest and by every query
 ```
-
-One model serves both agents via separate prompt profiles (TUT-57).
 
 ---
 
@@ -147,7 +156,7 @@ Run each of these and check the result. No application code is needed.
 | 1 | `uv --version` | 0.13 or newer |
 | 2 | `uv run python -V` | `Python 3.12.x` |
 | 3 | `ollama --version` | 0.40 or newer |
-| 4 | `ollama list` | `llama3.2:3b` is listed |
+| 4 | `ollama list` | `llama3.2:3b` and `nomic-embed-text` are listed |
 | 5 | `ollama run llama3.2:3b "In one sentence: what does TLS protect?"` | A coherent sentence about TLS |
 
 **6. Confirm Ollama is bound to loopback only.** This is the one check whose command differs per

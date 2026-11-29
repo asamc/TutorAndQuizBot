@@ -21,8 +21,11 @@ from PySide6.QtWidgets import (
 )
 
 from agents.agents import DISPLAY_SAFE_ERRORS, StudyAssistant
+from ingest.validator import ACCEPTED_SUFFIXES, MAX_UPLOAD_BYTES
 
-MAX_FILE_SIZE = 50 * 1024 * 1024
+# From the validator, so the dialog cannot offer a type the pipeline rejects.
+# These checks only give early feedback; the pipeline enforces both itself.
+FILE_DIALOG_FILTER = "Documents (" + " ".join(f"*{s}" for s in ACCEPTED_SUFFIXES) + ")"
 
 # The colors and appearance of the application.
 STYLE = """
@@ -409,7 +412,7 @@ class MainWindow(QMainWindow):
 
     def upload_files(self):
         paths, selected_filter = QFileDialog.getOpenFileNames(
-            self, "Upload files", "", "Documents (*.pdf *.docx *.txt)"
+            self, "Upload files", "", FILE_DIALOG_FILTER
         )
         if not paths:
             return
@@ -422,12 +425,12 @@ class MainWindow(QMainWindow):
             path = Path(file_path)
             filename = path.name
 
-            if path.suffix.lower() not in [".pdf", ".docx", ".txt"]:
+            if path.suffix.lower() not in ACCEPTED_SUFFIXES:
                 self.write_log(filename + ": unsupported file type")
                 continue
 
             try:
-                if path.stat().st_size > MAX_FILE_SIZE:
+                if path.stat().st_size > MAX_UPLOAD_BYTES:
                     self.write_log(filename + ": exceeds 50 MB")
                     continue
 
@@ -476,30 +479,18 @@ class MainWindow(QMainWindow):
         )
 
     def handle_file_event(self, event):
+        # The bytes go straight to the pipeline, which validates them in memory
+        # and makes the only stored copy. The UI writes nothing to disk
+        # (docs/ingest-interface.md section 2), so a rejected or flagged upload
+        # leaves no trace, and the filename is never used to build a path.
         header, fileslist = event
-        upload_dir = Path(__file__).resolve().parents[1] / "uploaded_documents"
-        upload_dir.mkdir(parents=True, exist_ok=True)
-
-        saved_paths = []
-        for filename, file_bytes in fileslist:
-            # Use only the basename so an uploaded filename cannot escape
-            # the upload directory.
-            safe_name = Path(filename).name
-            destination = upload_dir / safe_name
-            try:
-                destination.write_bytes(file_bytes)
-                saved_paths.append(str(destination))
-                self.write_log(f"{safe_name}: saved; starting ingestion")
-            except OSError as exc:
-                self.write_log(f"{safe_name}: could not save ({exc})")
-
-        if saved_paths:
-            self.progress_bar.setRange(0, 0)
-            self.progress_label.setText("Indexing documents...")
-            self.progress_bar.show()
-            self.start_agent_task(
-                header, lambda: self.assistant.add_files(saved_paths)
-            )
+        self.write_log(f"Ingesting {len(fileslist)} file(s)")
+        self.progress_bar.setRange(0, 0)
+        self.progress_label.setText("Indexing documents...")
+        self.progress_bar.show()
+        self.start_agent_task(
+            header, lambda: self.assistant.add_documents(fileslist)
+        )
 
     def receive_response(self, header, payload):
         # This slot is invoked on the Qt UI thread by the worker's signal.
