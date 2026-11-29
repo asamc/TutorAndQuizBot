@@ -50,6 +50,10 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
+          # Pinned: uv export output changes between releases (0.13.10 rewrote
+          # environment markers), which fails the requirements.txt check below.
+          # Bump this and re-export requirements.txt in the same commit.
+          version: "0.13.6"
           enable-cache: true
 
       - name: uv.lock is in sync with pyproject.toml
@@ -75,6 +79,10 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
+          # Pinned: uv export output changes between releases (0.13.10 rewrote
+          # environment markers), which fails the requirements.txt check below.
+          # Bump this and re-export requirements.txt in the same commit.
+          version: "0.13.6"
           enable-cache: true
 
       - name: Build the environment from the lockfile
@@ -110,6 +118,10 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
         with:
+          # Pinned: uv export output changes between releases (0.13.10 rewrote
+          # environment markers), which fails the requirements.txt check below.
+          # Bump this and re-export requirements.txt in the same commit.
+          version: "0.13.6"
           enable-cache: true
 
       # --locked fails if uv.lock is stale rather than silently updating it.

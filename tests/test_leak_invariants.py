@@ -143,7 +143,7 @@ def test_no_raise_inside_an_except_handler(path):
     `raise X from None` is not sufficient -- it clears __cause__ and leaves
     __context__. See parser._guarded for the shape that works.
     """
-    offenders = raises_inside_handlers(ast.parse(path.read_text()))
+    offenders = raises_inside_handlers(ast.parse(path.read_text(encoding="utf-8")))
     assert not offenders, (
         f"{relative(path)}: raise inside an except handler at "
         f"line(s) {offenders}. The caught exception stays on __context__ even "
@@ -156,7 +156,7 @@ def test_no_raise_inside_an_except_handler(path):
 @pytest.mark.parametrize("path", CHECKED, ids=relative)
 def test_a_broad_catch_never_renders_the_caught_exception(path):
     """Rule 2. If you caught everything, you do not know what you are printing."""
-    offenders = broad_catches_rendering_exception(ast.parse(path.read_text()))
+    offenders = broad_catches_rendering_exception(ast.parse(path.read_text(encoding="utf-8")))
     assert not offenders, (
         f"{relative(path)}: a handler catching Exception renders that "
         f"exception as text at line(s) {offenders}. Its message may be built "
@@ -233,7 +233,7 @@ def test_exempt_files_are_genuinely_still_violating():
     """The other half: once a file is clean, its exemption has to go, or the
     list rots into a permanent blind spot."""
     for name in EXEMPT:
-        tree = ast.parse((ROOT / name).read_text())
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"))
         still_bad = raises_inside_handlers(tree) or broad_catches_rendering_exception(
             tree
         )

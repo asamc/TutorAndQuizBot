@@ -77,7 +77,7 @@ def entries() -> dict:
     """
     if not MANIFEST_PATH.exists():
         return {}
-    return json.loads(MANIFEST_PATH.read_text())
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
 def lookup(doc_id: str) -> dict | None:
@@ -100,7 +100,7 @@ def _write_manifest(known: dict) -> None:
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(MANIFEST_DIR, 0o700)
     tmp = MANIFEST_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(known, indent=2, sort_keys=True))
+    tmp.write_text(json.dumps(known, indent=2, sort_keys=True), encoding="utf-8")
     os.chmod(tmp, 0o600)
     os.replace(tmp, MANIFEST_PATH)
 

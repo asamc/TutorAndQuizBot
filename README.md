@@ -142,6 +142,10 @@ Expect slower results on a machine with fewer cores, and faster on Apple Silicon
   through two seams so encryption can wrap them, and `keyring` and `cryptography` are already
   dependencies, but the encryption itself is not written. Until it is, `data/index/` holds
   document text in plaintext and is protected only by file permissions and `.gitignore`.
+- **On Windows those file permissions do nothing.** The index, `data/documents/` and the manifest
+  are set to owner-only (`0o700`/`0o600`) on macOS and Linux, but `os.chmod` on Windows only sets
+  the read-only flag, so there they inherit the parent folder's access list. Making them owner-only
+  on Windows needs ACLs; until then, keep the repo inside your own user profile.
 
 ## Status
 

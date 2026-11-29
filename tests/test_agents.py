@@ -189,7 +189,7 @@ def test_a_refused_upload_leaves_no_copy_anywhere(tmp_path, index_dir):
 def test_the_ui_writes_no_files():
     """Source check, because the UI needs a display to import. Interface doc 2:
     ingest performs every write under data/, the UI none."""
-    source = (pathlib.Path(__file__).parents[1] / "ui" / "main.py").read_text()
+    source = (pathlib.Path(__file__).parents[1] / "ui" / "main.py").read_text(encoding="utf-8")
     for call in ("write_bytes", "write_text", "uploaded_documents", "shutil."):
         assert call not in source, f"ui/main.py uses {call}"
 

@@ -497,7 +497,7 @@ def test_a_corrupt_manifest_is_a_result_not_an_exception(index_dir):
     than reading as empty and re-ingesting everything. That intent is kept --
     it is translated into an outcome here, not swallowed."""
     manifest.MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    manifest.MANIFEST_PATH.write_text("{not json")
+    manifest.MANIFEST_PATH.write_text("{not json", encoding="utf-8")
 
     _, result = run(CLEAN, "notes.txt", index_dir=index_dir)
     assert result.outcome is Outcome.INDEXING_FAILED
@@ -528,7 +528,7 @@ def test_a_torn_index_pair_is_a_result_not_an_exception(index_dir):
 def test_an_unreadable_manifest_message_names_no_path(index_dir):
     """A json or OS error carries the manifest's path; 4.5 forbids showing it."""
     manifest.MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    manifest.MANIFEST_PATH.write_text("{not json")
+    manifest.MANIFEST_PATH.write_text("{not json", encoding="utf-8")
     _, result = run(CLEAN, "notes.txt", index_dir=index_dir)
     assert str(manifest.MANIFEST_PATH) not in result.message
     assert "json" not in result.message.lower()
@@ -746,7 +746,7 @@ def test_verify_reports_an_unreadable_index_without_aborting(index_dir):
 
 def test_verify_reports_an_unreadable_manifest(index_dir):
     manifest.MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    manifest.MANIFEST_PATH.write_text("{not json")
+    manifest.MANIFEST_PATH.write_text("{not json", encoding="utf-8")
     findings = verify(index_dir=index_dir)
     assert [f.kind for f in findings] == [FindingKind.MANIFEST_UNREADABLE]
     assert str(manifest.MANIFEST_PATH) not in (findings[0].detail or "")
