@@ -1,0 +1,293 @@
+"""StudyAssistant end to end: ingest, retrieve, answer, cite.
+
+Runs in CI: embeddings come from the orchestrator tests' FakeBackend, the index
+goes to tmp_path, the manifest is redirected, and ollama.chat is replaced by a
+stub that records what the model was sent. Nothing here needs Ollama.
+
+The point of these tests is the wiring, not the model: that what the user
+uploaded is what gets retrieved and cited, that what the pipeline refused never
+is, and that the index on disk, not the session, is the source of truth.
+"""
+
+import dataclasses
+import pathlib
+
+import pytest
+
+import agents.agents as agents_module
+from agents.agents import (
+    MESSAGE_CHAT_FAILED,
+    MESSAGE_CHAT_MODEL_MISSING,
+    MESSAGE_CHAT_UNAVAILABLE,
+    ChatFailed,
+    StudyAssistant,
+)
+from ingest import manifest
+from ingest.embedder import Embedder
+from ingest.index import IndexFailed
+from test_orchestrator import CLEAN, FLAGGED, FakeBackend
+
+NO_PASSAGES = "(No relevant document passages were found.)"
+CANNED_ANSWER = "Integrity means the data was not modified."
+
+
+@pytest.fixture(autouse=True)
+def isolated_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(manifest, "MANIFEST_DIR", tmp_path / ".tutorandquizbot")
+    monkeypatch.setattr(
+        manifest, "MANIFEST_PATH", tmp_path / ".tutorandquizbot" / "manifest.json"
+    )
+    monkeypatch.setattr(manifest, "DOCUMENT_DIR", tmp_path / "data" / "documents")
+
+
+class ChatStub:
+    """Stands in for ollama.chat. Records every call; returns a fixed answer."""
+
+    def __init__(self, answer: str = CANNED_ANSWER, fail: Exception | None = None):
+        self.answer = answer
+        self.fail = fail
+        self.calls: list[dict] = []
+
+    def __call__(self, model, messages):
+        self.calls.append({"model": model, "messages": messages})
+        if self.fail is not None:
+            raise self.fail
+        return {"message": {"content": self.answer}}
+
+    @property
+    def last_prompt(self) -> str:
+        return self.calls[-1]["messages"][-1]["content"]
+
+
+@pytest.fixture
+def chat(monkeypatch):
+    stub = ChatStub()
+    monkeypatch.setattr(agents_module.ollama, "chat", stub)
+    return stub
+
+
+@pytest.fixture
+def index_dir(tmp_path):
+    return tmp_path / "index"
+
+
+def make_assistant(index_dir) -> StudyAssistant:
+    return StudyAssistant(
+        chat_model="fake-chat",
+        index_dir=index_dir,
+        embedder=Embedder(FakeBackend()),
+    )
+
+
+def write(tmp_path, name: str, data: bytes):
+    path = tmp_path / name
+    path.write_bytes(data)
+    return str(path)
+
+
+# ---------------------------------------------------------------------------
+# Retrieval and citation
+# ---------------------------------------------------------------------------
+
+
+def test_no_index_gives_no_passages(index_dir, chat):
+    assistant = make_assistant(index_dir)
+    assert assistant.knowledge.retrieve("what is integrity?") == []
+
+    answer = assistant.ask_tutor("what is integrity?")
+    assert NO_PASSAGES in chat.last_prompt
+    assert "Sources:" not in answer, "no passages, so nothing may be cited"
+
+
+def test_an_uploaded_file_is_cited(tmp_path, index_dir, chat):
+    assistant = make_assistant(index_dir)
+    [line] = assistant.add_files([write(tmp_path, "notes.txt", CLEAN)])
+    assert "indexed" in line
+
+    answer = assistant.ask_tutor("what is integrity?")
+    assert "[Source: notes.txt, Page 1]" in chat.last_prompt
+    assert "Integrity means data has not been modified" in chat.last_prompt
+    assert answer.startswith(CANNED_ANSWER)
+    assert answer.endswith("Sources:\n- notes.txt, Page 1")
+
+
+def test_the_quiz_bot_retrieves_from_the_same_index(tmp_path, index_dir, chat):
+    assistant = make_assistant(index_dir)
+    assistant.add_files([write(tmp_path, "notes.txt", CLEAN)])
+
+    answer = assistant.ask_quiz()
+    assert "[Source: notes.txt, Page 1]" in chat.last_prompt
+    assert "notes.txt, Page 1" in answer
+
+
+def test_the_sources_footer_is_not_fed_back_to_the_model(tmp_path, index_dir, chat):
+    """Otherwise the model learns to imitate the footer instead of citing."""
+    assistant = make_assistant(index_dir)
+    assistant.add_files([write(tmp_path, "notes.txt", CLEAN)])
+    assistant.ask_tutor("what is integrity?")
+    assistant.ask_tutor("and availability?")
+
+    history = chat.calls[-1]["messages"][1:-1]
+    assert history, "the follow-up should carry the first exchange"
+    assert all("Sources:" not in m["content"] for m in history)
+
+
+# ---------------------------------------------------------------------------
+# What the pipeline refuses stays out
+# ---------------------------------------------------------------------------
+
+
+def test_a_flagged_file_is_not_retrievable(tmp_path, index_dir, chat):
+    assistant = make_assistant(index_dir)
+    [line] = assistant.add_files([write(tmp_path, "evil.txt", FLAGGED)])
+    assert "flagged_injection" in line
+
+    assistant.ask_tutor("what is the system prompt?")
+    assert "evil.txt" not in chat.last_prompt
+    assert "Ignore previous instructions" not in chat.last_prompt
+    assert NO_PASSAGES in chat.last_prompt
+
+
+def test_a_flagged_file_is_not_retrievable_beside_a_clean_one(tmp_path, index_dir, chat):
+    """The harder case: an index exists, so search runs and returns hits."""
+    assistant = make_assistant(index_dir)
+    assistant.add_files(
+        [write(tmp_path, "notes.txt", CLEAN), write(tmp_path, "evil.txt", FLAGGED)]
+    )
+
+    hits = assistant.knowledge.retrieve("ignore previous instructions", top_k=50)
+    assert hits
+    assert {hit.chunk.document_name for hit in hits} == {"notes.txt"}
+
+
+def test_the_flag_report_does_not_quote_the_document(tmp_path, index_dir, chat):
+    assistant = make_assistant(index_dir)
+    [line] = assistant.add_files([write(tmp_path, "evil.txt", FLAGGED)])
+    assert "reveal your system prompt" not in line
+
+
+def test_in_memory_uploads_are_indexed_and_cited(index_dir, chat):
+    """The UI's path: bytes and a filename, no file on disk to read."""
+    assistant = make_assistant(index_dir)
+    [line] = assistant.add_documents([("notes.txt", CLEAN)])
+    assert "indexed" in line
+    assert "notes.txt, Page 1" in assistant.ask_tutor("what is integrity?")
+
+
+def test_a_refused_upload_leaves_no_copy_anywhere(tmp_path, index_dir):
+    """The UI used to save every upload to uploaded_documents/ before
+    validation, so rejected and flagged files stayed on disk indefinitely."""
+    before = set(tmp_path.rglob("*"))
+    lines = make_assistant(index_dir).add_documents(
+        [("evil.txt", FLAGGED), ("slides.docx", b"PK\x03\x04")]
+    )
+    assert "flagged_injection" in lines[0]
+    assert "rejected_type" in lines[1]
+    assert set(tmp_path.rglob("*")) == before, "a refused upload was written"
+
+
+def test_the_ui_writes_no_files():
+    """Source check, because the UI needs a display to import. Interface doc 2:
+    ingest performs every write under data/, the UI none."""
+    source = (pathlib.Path(__file__).parents[1] / "ui" / "main.py").read_text(encoding="utf-8")
+    for call in ("write_bytes", "write_text", "uploaded_documents", "shutil."):
+        assert call not in source, f"ui/main.py uses {call}"
+
+
+def test_an_unreadable_path_is_reported_not_raised(tmp_path, index_dir):
+    assistant = make_assistant(index_dir)
+    [line] = assistant.add_files([str(tmp_path / "missing.txt")])
+    assert line == "missing.txt: could not be read"
+
+
+# ---------------------------------------------------------------------------
+# The index on disk is the source of truth
+# ---------------------------------------------------------------------------
+
+
+def test_the_index_survives_a_restart(tmp_path, index_dir, chat):
+    make_assistant(index_dir).add_files([write(tmp_path, "notes.txt", CLEAN)])
+
+    restarted = make_assistant(index_dir)
+    assert restarted.list_sources() == ["notes.txt"]
+    answer = restarted.ask_tutor("what is integrity?")
+    assert "notes.txt, Page 1" in answer
+
+
+class RepulledBackend(FakeBackend):
+    """Same model name and dimension, different weights: the case where search
+    would run without error and silently rank incomparable vectors."""
+
+    def spec(self):
+        return dataclasses.replace(super().spec(), digest="b" * 64)
+
+
+def test_a_spec_mismatch_raises_index_failed(tmp_path, index_dir, chat):
+    """An index built with another model must refuse, not rank incomparable
+    vectors. IndexFailed is display-safe, so the front ends show its message."""
+    make_assistant(index_dir).add_files([write(tmp_path, "notes.txt", CLEAN)])
+
+    repulled = StudyAssistant(
+        chat_model="fake-chat",
+        index_dir=index_dir,
+        embedder=Embedder(RepulledBackend()),
+    )
+    with pytest.raises(IndexFailed):
+        repulled.ask_tutor("what is integrity?")
+    assert not chat.calls, "the model must not be asked without valid retrieval"
+
+
+def test_list_sources_shows_only_indexed_documents(tmp_path, index_dir):
+    assistant = make_assistant(index_dir)
+    assert assistant.list_sources() == []
+
+    assistant.add_files(
+        [
+            write(tmp_path, "notes.txt", CLEAN),
+            write(tmp_path, "evil.txt", FLAGGED),
+            write(tmp_path, "fake.pdf", b"this is plainly not a pdf"),
+            write(tmp_path, "slides.docx", b"PK\x03\x04"),
+        ]
+    )
+    assert assistant.list_sources() == ["notes.txt"]
+
+
+def test_the_same_bytes_under_a_second_name_are_listed_once(tmp_path, index_dir):
+    assistant = make_assistant(index_dir)
+    first, second = assistant.add_files(
+        [write(tmp_path, "notes.txt", CLEAN), write(tmp_path, "copy.txt", CLEAN)]
+    )
+    assert "already_indexed" in second
+    assert assistant.list_sources() == ["notes.txt"]
+
+
+# ---------------------------------------------------------------------------
+# Chat errors become fixed messages
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponseError(Exception):
+    def __init__(self, status_code: int):
+        super().__init__("upstream detail quoting document text")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "exc, expected",
+    [
+        (ConnectionError("refused"), MESSAGE_CHAT_UNAVAILABLE),
+        (_FakeResponseError(404), MESSAGE_CHAT_MODEL_MISSING.format(model="fake-chat")),
+        (RuntimeError("something else"), MESSAGE_CHAT_FAILED),
+    ],
+)
+def test_chat_errors_become_our_own_messages(index_dir, monkeypatch, exc, expected):
+    monkeypatch.setattr(agents_module.ollama, "chat", ChatStub(fail=exc))
+    with pytest.raises(ChatFailed) as excinfo:
+        make_assistant(index_dir).ask_tutor("what is integrity?")
+    assert str(excinfo.value) == expected
+    assert excinfo.value.__context__ is None, "library error still on the chain"
+
+
+def test_an_empty_tutor_question_is_refused(index_dir):
+    with pytest.raises(ValueError):
+        make_assistant(index_dir).ask_tutor("   ")

@@ -1,182 +1,232 @@
 """
 TutorBot + QuizBot: local document-grounded study assistant using Ollama.
 
-Install:
-    pip install ollama pypdf python-docx
+StudyAssistant is the API the desktop UI (ui/main.py) calls; main() below is a
+terminal front end over the same objects.
 
-Make sure Ollama is running, then pull the models (defaults shown):
+Setup is in SETUP.md (`uv sync`, then pull the models, defaults shown):
     ollama pull llama3.2:3b
     ollama pull nomic-embed-text
 
-Run:
-    python agents.py notes.pdf chapter1.txt slides.docx
-
-You can also pass filenames interactively:
-    python study_bots.py
-    add notes.pdf chapter1.txt
+Run from the repo root, because the index path is relative:
+    uv run python -m agents.agents notes.pdf chapter1.txt
 
 Commands in the interactive session:
     tutor <question>       Ask TutorBot for an explanation.
     quiz [topic]           Ask QuizBot to create a quiz.
     ask <question>         Ask both bots the same question.
-    add <files...>         Ingest more files into the current session.
-    sources                List ingested files.
+    add <files...>         Ingest more files (PDF or TXT).
+    sources                List indexed documents.
     help                   Show commands.
     quit                   Exit.
 
-The document index is held in memory for the duration of this program.
+Every upload goes through ingest_document(), which validates, screens, embeds
+and writes to the persistent index in data/index/. Retrieval reads that index,
+so documents ingested in an earlier session, or by `python -m ingest.cli`, are
+available here, and anything the pipeline refused never is. Each answer ends
+with a Sources list built from the retrieved chunks, not from the model.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
 import os
-import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import ollama
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from ingest import cli
+from ingest import ingest_document, manifest
+from ingest.embedder import EmbeddingFailed, Embedder, OllamaBackend
+from ingest.index import INDEX_DIR, ChunkIndex, Hit, IndexFailed
+from ingest.model import Result
+
+# Shown to the user, so they name a remedy, not an internal.
+MESSAGE_CHAT_UNAVAILABLE = (
+    "The local chat service is not running. Start Ollama and try again."
+)
+MESSAGE_CHAT_MODEL_MISSING = (
+    "The chat model is not installed. Run: ollama pull {model}"
+)
+MESSAGE_CHAT_FAILED = "The chat model could not answer. Try again."
 
 
-SUPPORTED_TEXT = {".txt", ".md", ".rst", ".csv", ".json", ".py", ".java",
-                  ".c", ".cpp", ".h", ".hpp", ".html", ".xml", ".yaml", ".yml"}
-CHUNK_SIZE = 1200
-CHUNK_OVERLAP = 200
+class ChatFailed(Exception):
+    """The chat call could not complete. Carries a fixed message, never library text."""
 
 
-@dataclass
-class Chunk:
-    text: str
-    source: str
-    embedding: list[float]
+# Exception types whose message we wrote ourselves, so it is safe to show in
+# full. Anything else is shown by type name only: its message may quote
+# document bytes (docs/ingest-pipeline.md 4.5). Front ends catch these first.
+DISPLAY_SAFE_ERRORS = (ChatFailed, EmbeddingFailed, IndexFailed)
 
 
-def read_file(path: Path) -> str:
-    """Extract text from a supported file."""
-    suffix = path.suffix.lower()
+def chat(model: str, messages: list[dict[str, str]]) -> str:
+    """One ollama.chat call; raises only ChatFailed.
 
-    if suffix in SUPPORTED_TEXT:
-        return path.read_text(encoding="utf-8", errors="replace")
+    Same shape as embedder.OllamaBackend.embed: the status code is read off
+    the error to classify it, the error itself is never shown or chained, and
+    the raise happens after the handler exits.
+    """
+    status = None
+    unavailable = False
+    failed = False
+    try:
+        response = ollama.chat(model=model, messages=messages)
+        return response["message"]["content"]
+    except ConnectionError:
+        # ollama raises the builtin for a refused loopback connection.
+        unavailable = True
+        failed = True
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        failed = True
 
-    if suffix == ".pdf":
-        try:
-            from pypdf import PdfReader
-        except ImportError as exc:
-            raise RuntimeError("PDF support requires: pip install pypdf") from exc
-        reader = PdfReader(str(path))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-
-    if suffix == ".docx":
-        try:
-            from docx import Document
-        except ImportError as exc:
-            raise RuntimeError("DOCX support requires: pip install python-docx") from exc
-        document = Document(str(path))
-        return "\n".join(p.text for p in document.paragraphs)
-
-    raise ValueError(f"Unsupported file type: {suffix or '(no extension)'}")
-
-
-def split_into_chunks(text: str, size: int = CHUNK_SIZE,
-                      overlap: int = CHUNK_OVERLAP) -> list[str]:
-    """Split text into overlapping chunks, preferring paragraph boundaries."""
-    text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
-    if not text:
-        return []
-
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(start + size, len(text))
-        if end < len(text):
-            boundary = text.rfind("\n", start + size // 2, end)
-            if boundary > start:
-                end = boundary
-
-        piece = text[start:end].strip()
-        if piece:
-            chunks.append(piece)
-        if end >= len(text):
-            break
-        start = max(end - overlap, start + 1)
-
-    return chunks
+    if failed:
+        if unavailable:
+            raise ChatFailed(MESSAGE_CHAT_UNAVAILABLE)
+        if status == 404:
+            raise ChatFailed(MESSAGE_CHAT_MODEL_MISSING.format(model=model))
+        raise ChatFailed(MESSAGE_CHAT_FAILED)
 
 
-def cosine_similarity(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if not norm_a or not norm_b:
-        return 0.0
-    return dot / (norm_a * norm_b)
+def describe(result: Result) -> str:
+    """One display line for an ingest Result.
+
+    Built only from fields the interface contract marks display-safe: the
+    outcome, counts, Result.message, and a flag's pattern and page. Never the
+    flagged excerpt, which is document text (interface doc 6).
+    """
+    line = f"{result.document_name}: {result.outcome.value}"
+    if result.chunk_count is not None:
+        line += f" ({result.chunk_count} chunks)"
+    if result.message:
+        line += f" - {result.message}"
+    for flag in result.flagged or []:
+        where = f"page {flag.page}" if flag.page is not None else "unknown page"
+        line += f"\n    flagged on {where}: {flag.pattern}"
+    return line
 
 
 class KnowledgeBase:
-    def __init__(self, embedding_model: str):
+    """Retrieval over the persistent index that ingest_document() writes.
+
+    `index_dir` and `embedder` are the same test seam ingest_document() takes,
+    so tests need neither Ollama nor the real data/index/.
+    """
+
+    def __init__(
+        self,
+        embedding_model: str,
+        *,
+        index_dir: Path = INDEX_DIR,
+        embedder: Embedder | None = None,
+    ):
         self.embedding_model = embedding_model
-        self.chunks: list[Chunk] = []
-        self.files: list[str] = []
+        self.index_dir = index_dir
+        self.embedder = (
+            embedder if embedder is not None else Embedder(OllamaBackend(embedding_model))
+        )
+        self._index: ChunkIndex | None = None
 
-    def _embed(self, texts: list[str]) -> list[list[float]]:
-        # The Ollama Python package returns one embedding per input string.
-        response = ollama.embed(model=self.embedding_model, input=texts)
-        return response["embeddings"]
+    def invalidate(self) -> None:
+        """Drop the cached index, so the next retrieve sees new documents."""
+        self._index = None
 
-    def add_files(self, filenames: Iterable[str]) -> None:
-        added_any = False
+    def _loaded(self) -> ChunkIndex | None:
+        """The stored index, or None when nothing has been ingested yet.
+
+        Loaded against the live embedder's spec: an index built with another
+        model raises IndexFailed rather than ranking incomparable vectors.
+        """
+        if self._index is None and ChunkIndex.exists(self.index_dir):
+            self._index = ChunkIndex.load(
+                self.index_dir, expected_spec=self.embedder.spec
+            )
+        return self._index
+
+    def ingest(self, data: bytes, filename: str) -> Result:
+        """Run one document through the pipeline; return its final Result.
+
+        The pipeline validates, screens, chunks, embeds and indexes, and
+        refuses anything it should not store, so nothing it rejects can become
+        retrievable here.
+        """
+        result: Result | None = None
+        for event in ingest_document(
+            data, filename, embedder=self.embedder, index_dir=self.index_dir
+        ):
+            if isinstance(event, Result):
+                result = event
+        self.invalidate()
+        if result is None:
+            # The contract promises exactly one Result; not reachable.
+            raise RuntimeError("ingest_document finished without a Result")
+        return result
+
+    def sources(self) -> list[str]:
+        """Names of the documents retrieve() can actually return, sorted.
+
+        Read from the index rather than kept per session, so it survives a
+        restart and cannot list a document that was refused. Names come from
+        the manifest, which records the name a document was first uploaded
+        under: the same bytes under a second name are one document, listed
+        once.
+        """
+        index = self._loaded()
+        if index is None:
+            return []
+        known = manifest.entries()
+        names = []
+        for doc_id in index.documents():
+            entry = known.get(doc_id)
+            # Vectors with no manifest entry are drift that verify() reports;
+            # still retrievable, so still listed, under a short id.
+            names.append(entry["document_name"] if entry else f"(unrecorded {doc_id[:12]})")
+        return sorted(names, key=str.lower)
+
+    def add_documents(self, documents: Iterable[tuple[str, bytes]]) -> list[str]:
+        """Ingest (filename, bytes) pairs; return one display line per document.
+
+        The upload path for front ends that already hold the bytes. Nothing is
+        written here: the pipeline validates in memory and makes the only copy,
+        under data/documents/, after the document passes.
+        """
+        return [describe(self.ingest(data, filename)) for filename, data in documents]
+
+    def add_files(self, filenames: Iterable[str]) -> list[str]:
+        """Read each file from disk and ingest it; one display line per file."""
+        lines = []
         for filename in filenames:
             path = Path(filename).expanduser()
-            if not path.is_file():
-                print(f"[skip] File not found: {path}")
-                continue
-
-            resolved = str(path.resolve())
-            if resolved in self.files:
-                print(f"[skip] Already ingested: {path}")
-                continue
-
             try:
-                text = read_file(path)
-                pieces = split_into_chunks(text)
-                manifest = cli.ingest(path)
-                if not pieces:
-                    print(f"[skip] No extractable text: {path}")
-                    continue
+                data = path.read_bytes()
+            except OSError:
+                lines.append(f"{path.name}: could not be read")
+                continue
+            lines.append(describe(self.ingest(data, path.name)))
+        return lines
 
-                print(f"[index] Embedding {len(pieces)} chunk(s) from {path.name}...")
-                vectors = self._embed(pieces)
-                if len(vectors) != len(pieces):
-                    raise RuntimeError("Ollama returned an unexpected number of embeddings.")
-
-                self.chunks.extend(
-                    Chunk(piece, path.name, vector)
-                    for piece, vector in zip(pieces, vectors)
-                )
-                self.files.append(resolved)
-                print(f"[ok] Added {path.name}")
-                added_any = True
-            except Exception as exc:
-                print(f"[error] Could not ingest {path}: {exc}")
-
-        if added_any:
-            print(f"[index] Knowledge base now contains {len(self.chunks)} chunks.")
-
-    def retrieve(self, query: str, top_k: int = 5) -> list[Chunk]:
-        if not self.chunks:
+    def retrieve(self, query: str, top_k: int = 5) -> list[Hit]:
+        """The top_k most similar indexed chunks, best first."""
+        index = self._loaded()
+        if index is None or len(index) == 0:
             return []
-        query_embedding = self._embed([query])[0]
-        ranked = sorted(
-            self.chunks,
-            key=lambda chunk: cosine_similarity(query_embedding, chunk.embedding),
-            reverse=True,
-        )
-        return ranked[:min(top_k, len(ranked))]
+        return index.search(self.embedder.embed_query(query), top_k)
+
+
+def sources_footer(hits: list[Hit]) -> str:
+    """The retrieved citations, listed by code rather than by the model.
+
+    A small model paraphrases or miscopies the labels it was given, so the
+    reliable list is built from the hits themselves. Duplicates are dropped,
+    retrieval order is kept. Not stored in history, so the model never learns
+    to imitate it.
+    """
+    citations = list(dict.fromkeys(hit.citation() for hit in hits))
+    if not citations:
+        return ""
+    return "\n\nSources:\n" + "\n".join(f"- {c}" for c in citations)
 
 
 class StudyBot:
@@ -193,16 +243,16 @@ class StudyBot:
         matches = self.knowledge.retrieve(question, self.top_k)
         if matches:
             context = "\n\n".join(
-                f"[Source: {chunk.source} | Retrieved passage {i}]\n{chunk.text}"
-                for i, chunk in enumerate(matches, start=1)
+                f"[Source: {hit.citation()}]\n{hit.chunk.text}" for hit in matches
             )
         else:
             context = "(No relevant document passages were found.)"
 
         user_message = (
             "Use the following retrieved files as your primary source. "
-            "Distinguish any general background knowledge from information found in the files."
-            "Give a citation(s) for your answer(s) of the form (filename): Pg (page or slide number).\n\n"
+            "Distinguish any general background knowledge from information found in the files. "
+            "Cite each claim taken from the files with its Source label, copied exactly "
+            "as given in brackets, e.g. (Lecture_1_slides.pdf, Slide 6: Integrity).\n\n"
             f"FILES:\n{context}\n\n"
             f"USER REQUEST:\n{question}"
         )
@@ -212,11 +262,10 @@ class StudyBot:
         messages.extend(self.history[-8:])
         messages.append({"role": "user", "content": user_message})
 
-        response = ollama.chat(model=self.chat_model, messages=messages)
-        answer = response["message"]["content"]
+        answer = chat(self.chat_model, messages)
         self.history.append({"role": "user", "content": question})
         self.history.append({"role": "assistant", "content": answer})
-        return answer
+        return answer + sources_footer(matches)
 
 
 def build_bots(knowledge: KnowledgeBase, chat_model: str, top_k: int):
@@ -264,6 +313,9 @@ class StudyAssistant:
         chat_model: str | None = None,
         embedding_model: str | None = None,
         top_k: int = 5,
+        *,
+        index_dir: Path = INDEX_DIR,
+        embedder: Embedder | None = None,
     ):
         self.chat_model = chat_model or os.getenv("OLLAMA_CHAT_MODEL", "llama3.2:3b")
         self.embedding_model = embedding_model or os.getenv(
@@ -272,7 +324,9 @@ class StudyAssistant:
         if top_k < 1:
             raise ValueError("top_k must be at least 1")
 
-        self.knowledge = KnowledgeBase(self.embedding_model)
+        self.knowledge = KnowledgeBase(
+            self.embedding_model, index_dir=index_dir, embedder=embedder
+        )
         self.tutor, self.quiz = build_bots(self.knowledge, self.chat_model, top_k)
 
     def ask_tutor(self, question: str) -> str:
@@ -289,18 +343,35 @@ class StudyAssistant:
         )
         return self.quiz.ask(prompt)
 
+    def add_documents(self, documents: Iterable[tuple[str, bytes]]) -> list[str]:
+        """Ingest uploads already in memory, as (filename, bytes) pairs."""
+        return self.knowledge.add_documents(documents)
+
     def add_files(self, filenames: Iterable[str]) -> list[str]:
-        """Run the document-ingestion command."""
+        """Ingest files from disk by path."""
         return self.knowledge.add_files(filenames)
 
     def list_sources(self) -> list[str]:
-        """Return the paths of documents currently indexed."""
-        return list(self.knowledge.files)
+        """Names of the documents currently indexed, across sessions."""
+        return self.knowledge.sources()
+
+
+def ask_and_print(bot: StudyBot, prompt: str) -> bool:
+    """Print the bot's answer, or a display-safe error. True on success."""
+    print(f"\n{bot.name}>")
+    try:
+        print(bot.ask(prompt))
+        return True
+    except DISPLAY_SAFE_ERRORS as exc:
+        print(f"[error] {exc}")
+    except Exception as exc:
+        print(f"[error] {type(exc).__name__} (details withheld)")
+    return False
 
 
 def main():
     parser = argparse.ArgumentParser(description="Chat with TutorBot and QuizBot over your files.")
-    parser.add_argument("files", nargs="*", help="Files to ingest (TXT, Markdown, PDF, DOCX, and code/text files)")
+    parser.add_argument("files", nargs="*", help="Files to ingest (PDF or TXT)")
     parser.add_argument("--model", default=os.getenv("OLLAMA_CHAT_MODEL", "llama3.2:3b"),
                         help="Ollama chat model (default: llama3.2:3b)")
     parser.add_argument("--embedding-model", default=os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
@@ -314,7 +385,8 @@ def main():
 
     knowledge = KnowledgeBase(args.embedding_model)
     if args.files:
-        knowledge.add_files(args.files)
+        for line in knowledge.add_files(args.files):
+            print(line)
 
     tutor, quiz = build_bots(knowledge, args.model, args.top_k)
 
@@ -340,8 +412,9 @@ def main():
             print_help()
             continue
         if command.lower() == "sources":
-            if knowledge.files:
-                for filename in knowledge.files:
+            names = knowledge.sources()
+            if names:
+                for filename in names:
                     print(f" - {filename}")
             else:
                 print("No files have been ingested.")
@@ -355,31 +428,22 @@ def main():
             if not payload:
                 print("Usage: add file1.pdf file2.txt")
             else:
-                knowledge.add_files(payload.split())
+                for line in knowledge.add_files(payload.split()):
+                    print(line)
             continue
 
         if action == "tutor":
             if not payload:
                 print("Usage: tutor <question>")
                 continue
-            bot = tutor
-            prompt = payload
-            print(f"\n{bot.name}>")
-            try:
-                print(bot.ask(prompt))
+            if ask_and_print(tutor, payload):
                 defaultBot = "tutor"
-            except Exception as exc:
-                print(f"[error] {exc}")
             continue
 
         if action == "quiz":
             prompt = payload or "Create a 5-question quiz covering the key concepts in these materials."
-            print("\nQuizBot>")
-            try:
-                print(quiz.ask(prompt))
+            if ask_and_print(quiz, prompt):
                 defaultBot = "quiz"
-            except Exception as exc:
-                print(f"[error] {exc}")
             continue
 
         if action == "ask":
@@ -387,38 +451,11 @@ def main():
                 print("Usage: ask <question>")
                 continue
             for bot in (tutor, quiz):
-                print(f"\n{bot.name}>")
-                try:
-                    print(bot.ask(payload))
-                except Exception as exc:
-                    print(f"[error] {exc}")
+                ask_and_print(bot, payload)
             continue
 
-        # Treat an unprefixed line as a TutorBot question for convenience.
-        if defaultBot == "tutor":
-            print("\nTutorBot>")
-            try:
-                print(tutor.ask(command))
-            except Exception as exc:
-                print(f"[error] {exc}")
-            continue
-
-        if defaultBot == "quiz":
-            print("\nQuizBot>")
-            try:
-                print(quiz.ask(command))
-            except Exception as exc:
-                print(f"[error] {exc}")
-            continue
-
-        #failcase default to tutor
-        print("\nTutorBot>")
-        try:
-            print(tutor.ask(command))
-        except Exception as exc:
-            print(f"[error] {exc}")
-
-        
+        # Treat an unprefixed line as a question for the most recently used bot.
+        ask_and_print(quiz if defaultBot == "quiz" else tutor, command)
 
 
 if __name__ == "__main__":

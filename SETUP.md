@@ -30,17 +30,31 @@ uv run pre-commit install    # required, see section 2
 
 `uv sync` reads `.python-version` and `pyproject.toml`, fetches Python 3.12 if you do not have it,
 creates `.venv`, and installs the locked dependencies including the hook tooling. No flags are
-needed for ingest work.
+needed for ingest, embedding or indexing work.
 
-### Optional heavy extras — not needed for ingest
+`faiss-cpu` and `numpy` are in the default dependency set, not an extra: the `indexed` outcome is
+unreachable without them, so they are as core as `pypdf`. They add about 25 MB. Prebuilt wheels
+exist for every platform the team uses — macOS arm64 (14+) and x86_64 (15+), manylinux and musl on
+x86_64 and aarch64, Windows amd64 and arm64 — so nothing is built from source.
+
+`sentence-transformers` and `torch` were removed in TUT-66. `nomic-embed-text` runs through the
+Ollama runtime the project already depends on (architecture doc 5.1), so the second inference stack
+and its ~2–3 GB are gone, along with the Linux CPU-only `torch` index override that existed to keep
+it from dragging in ~18 CUDA packages.
+
+`pyside6-essentials` is also a default dependency, for the desktop UI in `ui/main.py`. It is the
+core Qt modules only (QtCore, QtGui, QtWidgets), without the WebEngine, PDF and other add-ons that
+the full `pyside6` package pulls in. It replaces the `ui` extra, which only ever held `streamlit`
+and was never used.
+
+**Linux only:** Qt needs one system library that pip cannot install. Without it the UI fails with
+"Could not load the Qt platform plugin xcb":
 
 ```bash
-uv sync --extra ml
+sudo apt install libxcb-cursor0
 ```
 
-`--extra ml` adds `faiss-cpu`, `sentence-transformers`, `torch` and `streamlit`: roughly 2–3 GB.
-Pull it in only when retrieval (TUT-4) or the UI (TUT-10) lands. On Linux, `pyproject.toml` pins
-`torch` to the CPU-only index so it does not drag in ~18 CUDA packages.
+Alternatively, on a Wayland desktop, launch with `QT_QPA_PLATFORM=wayland uv run python -m ui.main`.
 
 ### Without uv
 
@@ -62,8 +76,8 @@ Required once per clone. Without it the hooks do not fire for you.
 uv run pre-commit install
 ```
 
-Writes the hook into `.git/hooks/pre-commit`. Required defence for R3 — see
-[README.md](README.md#secret-scanning) for why, and `docs/threat-model.md` section 5.3.
+Writes the hook into `.git/hooks/pre-commit`. It guards the keychain-held index encryption key
+— see [README.md](README.md#secret-scanning) for why, and `docs/threat-model.md` section 4.3.
 
 ### What runs on every `git commit`
 
@@ -115,9 +129,10 @@ and that is what gates a merge.
 
 ---
 
-## 3. Ollama and the model
+## 3. Ollama and the models
 
-Needed for the agents, **not** for ingest.
+Needed for both ingest and the agents: ingest embeds every page through Ollama, so without it an
+upload ends in `indexing_failed`.
 
 | OS | Command |
 |---|---|
@@ -126,10 +141,9 @@ Needed for the agents, **not** for ingest.
 | Windows | Installer from [ollama.com/download](https://ollama.com/download) |
 
 ```bash
-ollama pull llama3.2:3b
+ollama pull llama3.2:3b        # chat: one model serves both agents via separate prompt profiles (TUT-57)
+ollama pull nomic-embed-text   # embeddings: used by ingest and by every query
 ```
-
-One model serves both agents via separate prompt profiles (TUT-57).
 
 ---
 
@@ -142,7 +156,7 @@ Run each of these and check the result. No application code is needed.
 | 1 | `uv --version` | 0.13 or newer |
 | 2 | `uv run python -V` | `Python 3.12.x` |
 | 3 | `ollama --version` | 0.40 or newer |
-| 4 | `ollama list` | `llama3.2:3b` is listed |
+| 4 | `ollama list` | `llama3.2:3b` and `nomic-embed-text` are listed |
 | 5 | `ollama run llama3.2:3b "In one sentence: what does TLS protect?"` | A coherent sentence about TLS |
 
 **6. Confirm Ollama is bound to loopback only.** This is the one check whose command differs per
@@ -159,9 +173,15 @@ network, which breaks the trust boundary in the threat model.
 
 ## 5. Running the ingest pipeline
 
-Stages run in order: validate → hash → parse → screen → chunk → store → record. A flagged
-document stops at screening and nothing is stored or indexed. Embedding and indexing are not
-wired yet (TUT-58). The pipeline never calls the LLM, so section 3 is not a prerequisite.
+Stages run in order: validate → hash → parse → screen → chunk → embed → index → store → record.
+A flagged document stops at screening and nothing is stored or indexed.
+
+Two things follow from that order. **Embedding needs Ollama**, so section 3 *is* a prerequisite for
+ingesting — though not for `--list`, `--verify` or `--delete`, which deliberately work without a
+model running. And **the manifest entry is written last**, as the commit point: a document that
+fails to embed or index leaves nothing behind, so retrying is a plain re-upload. `--verify` reports
+either kind of drift if it ever happens, and `--reindex` repairs an entry whose vectors are
+missing.
 
 ### Ingest one or more files
 
@@ -180,8 +200,9 @@ we cannot parse would surface later as `PARSE_FAILED` and read like a corrupt do
 |---|---|
 | `--chunks` | Print one line per chunk: document, page/slide, heading, character count. Metadata only; chunk text is never printed. |
 | `--list` | Show the manifest: 16-char document id, filename, page count, chunk count, ingest timestamp. The id prefix shown here is what `--delete` takes. |
-| `--verify` | Re-hash every stored document against its recorded SHA-256 (TUT-23). Prints `ok` / `MISMATCH` / `missing` per document, and exits 1 if anything fails. |
-| `--delete ID [ID ...]` | Remove the manifest entry **and** the stored file. Takes the id prefixes `--list` prints, or full 64-char ids. An ambiguous prefix is refused and names the candidates rather than guessing. |
+| `--verify` | Re-hash every stored document against its recorded SHA-256 (TUT-23), **and** cross-check it against the index. Prints `ok` / `MISMATCH` / `missing` / `unindexed` / `COUNT` per document, plus `ORPHAN` for vectors with no manifest entry, and exits 1 if anything fails. Needs no model. |
+| `--reindex` | Index any recorded document whose vectors are missing, reading the stored bytes back and re-checking their hash first. The repair path for entries recorded before indexing existed. |
+| `--delete ID [ID ...]` | Remove the document's **vectors, stored file and manifest entry** — in that order, so a crash never leaves content that retrieval can still answer from. Takes the id prefixes `--list` prints, or full 64-char ids. An ambiguous prefix is refused and names the candidates rather than guessing. Refuses outright if the index cannot be read, rather than deleting half the state. |
 | `--all` | With `--delete` only: every recorded document. This is "purge everything recorded", not "purge test files" — run `--list` first. |
 | `--yes` | Skip the confirmation prompt. Required when stdin is not a terminal, so CI cannot silently wipe state. |
 

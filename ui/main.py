@@ -4,7 +4,10 @@ Run from the project folder:
     uv run python -m ui.main
 """
 
+import os
+import signal
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -17,12 +20,12 @@ from PySide6.QtWidgets import (
     QSplitter, QVBoxLayout, QWidget,
 )
 
-try:
-    from agents import StudyAssistant
-except ImportError:
-    from agents.agents import StudyAssistant
+from agents.agents import DISPLAY_SAFE_ERRORS, StudyAssistant
+from ingest.validator import ACCEPTED_SUFFIXES, MAX_UPLOAD_BYTES
 
-MAX_FILE_SIZE = 50 * 1024 * 1024
+# From the validator, so the dialog cannot offer a type the pipeline rejects.
+# These checks only give early feedback; the pipeline enforces both itself.
+FILE_DIALOG_FILTER = "Documents (" + " ".join(f"*{s}" for s in ACCEPTED_SUFFIXES) + ")"
 
 # The colors and appearance of the application.
 STYLE = """
@@ -76,8 +79,15 @@ class AgentTask(QRunnable):
         try:
             result = self.function()
             self.signals.finished.emit(self, self.header, result)
-        except Exception as exc:
+        except DISPLAY_SAFE_ERRORS as exc:
+            # Our own fixed messages, written to name a remedy.
             self.signals.failed.emit(self, self.header, str(exc))
+        except Exception as exc:
+            # Type name only: the message may quote document bytes
+            # (ingest-pipeline 4.5).
+            self.signals.failed.emit(
+                self, self.header, f"{type(exc).__name__} (details withheld)"
+            )
 
 
 class MessageInput(QPlainTextEdit):
@@ -142,7 +152,44 @@ class ChatPanel(QFrame):
         send_button.setObjectName("send")
         send_button.clicked.connect(self.send_message)
         input_row.addWidget(send_button, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        # Shown while a request is running. A CPU-only model can take a minute
+        # to answer, and without this the panel looks dead in the meantime.
+        self.pending = 0
+        self.thinking_since = 0.0
+        self.thinking_label = QLabel()
+        self.thinking_label.setStyleSheet("color: #9a9a9a; font-style: italic;")
+        self.thinking_label.hide()
+        layout.addWidget(self.thinking_label)
+        self.thinking_timer = QTimer(self)
+        self.thinking_timer.setInterval(1000)
+        self.thinking_timer.timeout.connect(self._update_thinking)
+
         layout.addLayout(input_row)
+
+    def start_thinking(self):
+        self.pending += 1
+        if self.pending == 1:
+            self.thinking_since = time.monotonic()
+            self._update_thinking()
+            self.thinking_label.show()
+            self.thinking_timer.start()
+
+    def stop_thinking(self):
+        """Hide the indicator once nothing is pending; return seconds waited."""
+        elapsed = time.monotonic() - self.thinking_since
+        self.pending = max(0, self.pending - 1)
+        if self.pending == 0:
+            self.thinking_timer.stop()
+            self.thinking_label.hide()
+        return elapsed
+
+    def _update_thinking(self):
+        seconds = int(time.monotonic() - self.thinking_since)
+        waiting = f" ({self.pending} requests)" if self.pending > 1 else ""
+        self.thinking_label.setText(
+            f"{self.bot_name} is thinking... {seconds}s{waiting}"
+        )
 
     def add_message(self, speaker, message):
         # A user message sits on the right. A bot message sits on the left.
@@ -345,9 +392,11 @@ class MainWindow(QMainWindow):
         if command_lower == "clear" or command_lower == "cls":
             self.console.clear()
         elif command_lower == "help":
-            self.write_log("Commands: clear, cls, help, status")
+            self.write_log("Commands: clear, cls, help, status, exit, quit")
         elif command_lower == "status":
             self.write_log("Files sent: " + str(self.files_sent))
+        elif command_lower in ("exit", "quit"):
+            self.close()
         else:
             self.write_log("Unknown command: " + command)
 
@@ -363,7 +412,7 @@ class MainWindow(QMainWindow):
 
     def upload_files(self):
         paths, selected_filter = QFileDialog.getOpenFileNames(
-            self, "Upload files", "", "Documents (*.pdf *.docx *.txt)"
+            self, "Upload files", "", FILE_DIALOG_FILTER
         )
         if not paths:
             return
@@ -376,12 +425,12 @@ class MainWindow(QMainWindow):
             path = Path(file_path)
             filename = path.name
 
-            if path.suffix.lower() not in [".pdf", ".docx", ".txt"]:
+            if path.suffix.lower() not in ACCEPTED_SUFFIXES:
                 self.write_log(filename + ": unsupported file type")
                 continue
 
             try:
-                if path.stat().st_size > MAX_FILE_SIZE:
+                if path.stat().st_size > MAX_UPLOAD_BYTES:
                     self.write_log(filename + ": exceeds 50 MB")
                     continue
 
@@ -416,6 +465,7 @@ class MainWindow(QMainWindow):
     def handle_tutor_event(self, event):
         header, message = event
         self.write_log("Tutor: processing request")
+        self.tutor.start_thinking()
         self.start_agent_task(
             header, lambda: self.assistant.ask_tutor(message)
         )
@@ -423,48 +473,39 @@ class MainWindow(QMainWindow):
     def handle_quiz_event(self, event):
         header, message = event
         self.write_log("Quiz: processing request")
+        self.quiz.start_thinking()
         self.start_agent_task(
             header, lambda: self.assistant.ask_quiz(message)
         )
 
     def handle_file_event(self, event):
+        # The bytes go straight to the pipeline, which validates them in memory
+        # and makes the only stored copy. The UI writes nothing to disk
+        # (docs/ingest-interface.md section 2), so a rejected or flagged upload
+        # leaves no trace, and the filename is never used to build a path.
         header, fileslist = event
-        upload_dir = Path(__file__).resolve().parents[1] / "uploaded_documents"
-        upload_dir.mkdir(parents=True, exist_ok=True)
-
-        saved_paths = []
-        for filename, file_bytes in fileslist:
-            # Use only the basename so an uploaded filename cannot escape
-            # the upload directory.
-            safe_name = Path(filename).name
-            destination = upload_dir / safe_name
-            try:
-                destination.write_bytes(file_bytes)
-                saved_paths.append(str(destination))
-                self.write_log(f"{safe_name}: saved; starting ingestion")
-            except OSError as exc:
-                self.write_log(f"{safe_name}: could not save ({exc})")
-
-        if saved_paths:
-            self.progress_bar.setRange(0, 0)
-            self.progress_label.setText("Indexing documents...")
-            self.progress_bar.show()
-            self.start_agent_task(
-                header, lambda: self.assistant.add_files(saved_paths)
-            )
+        self.write_log(f"Ingesting {len(fileslist)} file(s)")
+        self.progress_bar.setRange(0, 0)
+        self.progress_label.setText("Indexing documents...")
+        self.progress_bar.show()
+        self.start_agent_task(
+            header, lambda: self.assistant.add_documents(fileslist)
+        )
 
     def receive_response(self, header, payload):
         # This slot is invoked on the Qt UI thread by the worker's signal.
         if header == "t":
+            elapsed = self.tutor.stop_thinking()
             message = str(payload)
             self.tutor.history.append(("assistant", message))
             self.tutor.add_message("assistant", message)
-            self.write_log("Tutor: response received")
+            self.write_log(f"Tutor: response received ({elapsed:.0f}s)")
         elif header == "q":
+            elapsed = self.quiz.stop_thinking()
             message = str(payload)
             self.quiz.history.append(("assistant", message))
             self.quiz.add_message("assistant", message)
-            self.write_log("Quiz: response received")
+            self.write_log(f"Quiz: response received ({elapsed:.0f}s)")
         elif header == "f":
             if payload is None:
                 self.write_log("Files ingested")
@@ -477,19 +518,59 @@ class MainWindow(QMainWindow):
     def receive_error(self, header, error):
         self.write_log(f"{header}: error: {error}")
         if header == "t":
+            self.tutor.stop_thinking()
             self.tutor.add_message("assistant", f"Error: {error}")
         elif header == "q":
+            self.quiz.stop_thinking()
             self.quiz.add_message("assistant", f"Error: {error}")
         elif header == "f":
             self.progress_label.setText("")
             self.progress_bar.hide()
 
 
-if __name__ == "__main__":
+def install_signal_handlers(app):
+    """Quit cleanly on SIGTERM (kill, logout) and SIGINT (Ctrl+C in the terminal).
+
+    Python only runs signal handlers when the interpreter gets control, and
+    Qt's event loop is C++, so a no-op timer hands control back every 200 ms.
+    The timer is returned so the caller keeps it alive.
+    """
+    def stop(signum, frame):
+        print(f"\nReceived {signal.Signals(signum).name}, shutting down.", flush=True)
+        app.quit()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+
+    wake = QTimer()
+    wake.timeout.connect(lambda: None)
+    wake.start(200)
+    return wake
+
+
+def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
 
     window = MainWindow()
     window.show()
-    sys.exit(app.exec())
+    wake = install_signal_handlers(app)
+
+    code = app.exec()
+    wake.stop()
+
+    # A model call still running would hold the process open until it
+    # finished (up to a minute on CPU) and then emit into the deleted window.
+    # Leave without waiting for it. An interrupted ingest is safe: the pipeline
+    # records a document only after its index write, and repairs drift on the
+    # next run (docs/ingest-pipeline.md section 3).
+    if QThreadPool.globalInstance().activeThreadCount():
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

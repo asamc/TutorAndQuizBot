@@ -27,7 +27,7 @@ EXPECTED_DATACLASSES = {"Progress", "Result", "Flag"}
 
 def _published_source() -> str:
     """The first ```python block in the interface doc."""
-    blocks = re.findall(r"```python\n(.*?)```", DOC_PATH.read_text(), re.S)
+    blocks = re.findall(r"```python\n(.*?)```", DOC_PATH.read_text(encoding="utf-8"), re.S)
     assert blocks, f"no python block found in {DOC_PATH.name}"
     return blocks[0]
 

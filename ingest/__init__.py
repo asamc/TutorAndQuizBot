@@ -3,12 +3,14 @@
 Design and security requirements: docs/ingest-pipeline.md
 Contract with the UI: docs/ingest-interface.md
 
-The orchestrator -- ingest_document(), the generator described in the interface
-doc -- is deliberately not implemented yet. No Outcome in the published contract
-can honestly describe a pipeline that stops after chunking: INDEXED would be
-false, and adding a new Outcome would break the contract the UI is built
-against. It gets wired once embedding and indexing exist, which are blocked on
-TUT-58.
+ingest_document() -- the generator described in the interface doc -- is wired:
+every stage from validating to indexing exists, so INDEXED is a claim the
+pipeline can honestly make. It lives in ingest/pipeline.py and is re-exported
+here, which is the import the interface doc implies:
+
+    from ingest import ingest_document
+
+ingest/cli.py drives it for the command line until a UI exists.
 
 Until then the stages are used directly, which is also how they are tested and
 how ingest/cli.py drives them:
@@ -25,6 +27,7 @@ from ingest.model import (
     Result,
     Stage,
 )
+from ingest.pipeline import ingest_document, reindex_pending
 
 __all__ = [
     "Chunk",
@@ -34,4 +37,6 @@ __all__ = [
     "Progress",
     "Result",
     "Stage",
+    "ingest_document",
+    "reindex_pending",
 ]

@@ -14,7 +14,7 @@ The UI passes **file bytes and the original filename**, and nothing else.
 
 Ingest performs **every write under `data/`**. The UI never touches the filesystem.
 
-This is worth stating because the obvious Streamlit idiom is for the UI to save the upload itself. Two reasons not to:
+This is worth stating because the obvious UI idiom is to save the upload somewhere first and hand ingest a path. Two reasons not to:
 
 - TUT-51 requires the file to land only in `data/documents/`.
 - Keeping all `data/` writes inside one module means the R2 filesystem-permission and gitignore story can be audited in one place rather than across two.
@@ -43,6 +43,7 @@ class Outcome(str, Enum):
     REJECTED_SIZE             = "rejected_size"
     REJECTED_CONTENT_MISMATCH = "rejected_content_mismatch"
     PARSE_FAILED              = "parse_failed"
+    INDEXING_FAILED           = "indexing_failed"
     FLAGGED_INJECTION         = "flagged_injection"
 
 @dataclass
@@ -69,6 +70,15 @@ def ingest_document(data: bytes, filename: str) -> Iterator[Progress | Result]:
     """Yields Progress events, then exactly one Result as the final item."""
 ```
 
+Implemented in `ingest/pipeline.py` and re-exported, so the import is `from ingest import
+ingest_document`. The implementation also accepts two keyword-only arguments, `embedder=` and
+`index_dir=`, which are **not part of this contract**: they exist so tests can run the whole pipeline
+without a local Ollama and without touching `data/index/`. Call it with bytes and a filename.
+
+"Exactly one Result as the final item" is a promise about every path, including the ones that are
+nobody's fault — a damaged manifest, an index that will not load, a full disk during the final write.
+Each of those is a `Result`, never an exception, because the UI has no other error channel.
+
 Progress is part of the contract, not an optional extra. TUT-51 requires progress shown during parsing, chunking and indexing, so a single blocking call cannot satisfy that story.
 
 ## 4. Progress Stages
@@ -91,10 +101,11 @@ Every run ends in exactly one of these. Each needs different UI treatment, so th
 |---|---|---|
 | `indexed` | Success | Confirm document name and chunk count |
 | `already_indexed` | Same document ingested previously | **Not an error.** TUT-19 forbids duplicates on re-ingest |
-| `rejected_type` | Not PDF, DOCX or TXT | Rejection, state the accepted types |
+| `rejected_type` | Not PDF or TXT (DOCX is not accepted) | Rejection, state the accepted types |
 | `rejected_size` | Over the 50 MB cap | Rejection, state the limit |
 | `rejected_content_mismatch` | Extension disagrees with actual content | Rejection, no file internals |
 | `parse_failed` | Text extraction failed | Show `message` only |
+| `indexing_failed` | Embedding or the index write could not complete | Show `message` only, and offer a retry. See below |
 | `flagged_injection` | Instruction-like phrasing found | Review screen, see section 6 |
 
 Two display rules apply to every `message`:
@@ -102,17 +113,48 @@ Two display rules apply to every `message`:
 - Never show file internals, stack traces or library errors (TUT-15).
 - Never show vectors, raw chunks, embeddings or internal document IDs (TUT-54, threat-model section 4.3).
 
+### `indexing_failed` is the one outcome that is not about the document
+
+Every other outcome is a verdict on the uploaded file: its type, its size, whether its bytes match its
+extension, whether text could be extracted, how it is phrased. Those are deterministic — the same bytes
+produce the same outcome every time, so "rejected" means *do not bother trying this file again*.
+
+`indexing_failed` is a verdict on **the machine**. It means the document was accepted, parsed and screened
+cleanly, and then embedding or the index write could not complete. The usual causes are the local Ollama
+runtime not running, the `nomic-embed-text` model not pulled, no space or permission to write
+`data/index/`, or no keychain available to unlock the encrypted index (threat-model 4.3 requires refusing
+rather than falling back to a key file).
+
+Three consequences for the UI:
+
+- **It is retryable, and the remedy is on the machine, not in the file.** The same upload will succeed once
+  the cause is fixed. Do not word it as a rejection, and do not tell the user their document is faulty.
+- **Nothing was stored, recorded or indexed.** A failed run leaves no trace, so a retry is a plain re-upload
+  rather than a resume, and the next attempt will not report `already_indexed`.
+- **`message` carries the remedy**, as a fixed string written by us — "The local embedding model is not
+  available." — never the underlying exception. `ollama`'s own errors are safe-looking but they are library
+  errors, which the first display rule above already forbids, and the parser's are measurably worse
+  (ingest-pipeline 4.5).
+
+Before this existed there was no honest answer here: `parse_failed` was the closest fit and it is a lie,
+because it would tell someone whose Ollama is simply not started that their PDF is corrupt.
+
+Which stage failed is available from the last `Progress` event the UI received — `embedding` or `indexing` —
+so the outcome deliberately does not encode it twice.
+
 ### Upload size cap
 
 **50 MB.** Image-heavy slide decks commonly run 10 to 30 MB, so this accepts normal course material while preventing one upload from stalling CPU-only embedding.
 
-Set `server.maxUploadSize = 50` in `.streamlit/config.toml` so the browser rejects oversized files early with a usable message. Ingest still enforces the cap itself — the caller is never trusted — so `rejected_size` remains reachable.
+The desktop UI (`ui/main.py`, PySide6) checks the file size before reading it, so an oversized file is refused early with a usable message. Ingest still enforces the cap itself — the caller is never trusted — so `rejected_size` remains reachable.
 
 ## 6. Open Items
 
 - **Process layout** (TUT-55, Jacob). In-process is assumed above. A separate process turns section 3 into a wire format.
 - **How much flagged text may be displayed** (TUT-18 against TUT-54). TUT-18 requires the user be told what was flagged and where; TUT-54 and threat-model section 4.3 say the UI never displays raw document content. A flagged excerpt *is* document text. Defensible, because whoever uploaded the file already has it, but it needs an explicit decision and a maximum snippet length. `Flag.excerpt` is typed optional until then; `Flag.pattern` and `Flag.page` are safe to show either way.
-- **Expected ingest duration.** Partly measured, and smaller than first assumed. The real lecture decks hold ~440 to ~490 words each across 10 to 11 pages, which is roughly 10 chunks per lecture and a few hundred for a whole semester. Embedding that volume is quick, so **no stage is slow enough to need a progress bar for its own sake** — progress is still worth showing for the larger documents the pipeline should tolerate, but do not design the UI around a long wait. Exact embedding throughput is still unmeasured: the `ml` extra is not installed. A figure will follow once embedding runs.
+- **Expected ingest duration.** Partly measured, and smaller than first assumed. The real lecture decks hold ~440 to ~490 words each across 10 to 11 pages, which is roughly 10 chunks per lecture and a few hundred for a whole semester. Embedding that volume is quick, so **no stage is slow enough to need a progress bar for its own sake** — progress is still worth showing for the larger documents the pipeline should tolerate, but do not design the UI around a long wait. Now measured: `nomic-embed-text` on CPU runs **~13.2 chunks/s**, so a 10-chunk lecture is under a second and the whole ~250-chunk semester is about 20 seconds.
+
+  **Confirmed end to end, not extrapolated.** Ingesting all 27 decks through the finished pipeline — validate, parse, screen, chunk, embed, index, store, record, including 27 separate index writes — takes **16.9 s for 251 chunks**, and one lecture is well under a second. So the estimate above held, and the stages added since it was written cost nothing noticeable. Build the UI for a short wait with a progress indicator, not for a long one.
 
 ### The flagged-injection review
 

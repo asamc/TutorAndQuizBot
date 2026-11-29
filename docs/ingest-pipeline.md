@@ -31,6 +31,9 @@ The documents also have a dual nature that most pipelines do not deal with:
 | `ingest/manifest.py` | SHA-256 hashing; manifest stored outside `data/` | TUT-17 |
 | `ingest/screener.py` | Injection screening to `list[Flag]` | TUT-18 |
 | `ingest/chunker.py` | One chunk per page, with citation metadata | TUT-16 |
+| `ingest/embedder.py` | Chunks to unit-norm vectors via Ollama | TUT-65 |
+| `ingest/index.py` | Faiss index plus the chunk sidecar under `data/index/` | TUT-58 |
+| `ingest/pipeline.py` | `ingest_document()`, delete, verify, reindex | TUT-58 |
 | `security/patterns.py` | The injection pattern list itself | TUT-18 |
 | `ingest/cli.py` | Drives the stages from the command line | — |
 
@@ -38,22 +41,25 @@ Every module in the table is implemented. The pattern list belongs in `security/
 
 **`model.py` is the keystone.** The screener and the chunker both read `PageRecord`, so its shape decides what they can do. A `PageRecord` that loses the page number cannot support citations or page-located flags. Settle it first; it is the most expensive thing here to change later.
 
-**There is deliberately no orchestrator yet.** No `Outcome` in the published contract can honestly describe a pipeline that stops after chunking — `indexed` would be false, and inventing a new outcome would break the contract the UI is being built against. Wire the generator when embedding and indexing exist.
+**`ingest/pipeline.py` is the orchestrator**, and `ingest_document()` in it is the entry point the interface doc publishes. Every stage now exists, so `indexed` is a claim the pipeline can honestly make. It owns the whole document lifecycle — `ingest_document()`, `delete_document()`, `verify()` and `reindex_pending()`.
 
-Until then `ingest/cli.py` drives the stages in order and reports where it stopped, which is how the pipeline is exercised before the UI exists:
+`ingest/cli.py` is a *caller* of it, not a second implementation. Three jobs: read bytes off disk, drive the generator, render each `Progress` and the one `Result` as text. That is deliberately the same job the desktop UI (`ui/main.py`) does, which meant the contract was exercised by a real consumer before the UI existed:
 
 ```
 uv run python -m ingest.cli data/documents/Lecture_1_slides.pdf   # ingest
 uv run python -m ingest.cli --chunks notes.txt                    # + citations
 uv run python -m ingest.cli --list                                # the manifest
-uv run python -m ingest.cli --verify                              # re-hash stored docs
+uv run python -m ingest.cli --verify                              # hash + index check
+uv run python -m ingest.cli --reindex                             # repair missing vectors
 ```
 
-It prints the real `Outcome` value for every state that is reachable today — `rejected_*`, `parse_failed`, `flagged_injection`, `already_indexed` — and for a clean document says `chunked, not indexed` rather than claiming an outcome the pipeline cannot deliver. When TUT-58 lands, `ingest_document()` wraps the same calls and that last line becomes `indexed`.
+Note that the CLI reads the bytes rather than handing over a path: interface doc 2 puts every write under `data/` inside ingest and has the caller pass bytes and a filename only, so the CLI stands where the UI will.
+
+**Correctness rules belong below the front end, not in it.** Deletion ordering is the example that matters: vectors are purged and made durable *before* the manifest entry is dropped, because a crash the other way round leaves vectors retrieval still answers from — content the user asked to delete — while a crash this way leaves an entry `verify()` reports and `--reindex` repairs. That rule lived in `cli.py` briefly, which would have required the first UI delete button to rediscover it.
 
 ## 3. Stage Order Is a Security Property
 
-The order in `ingest-interface.md` section 4 is not stylistic. Four orderings are load-bearing.
+The order in `ingest-interface.md` section 4 is not stylistic. Five orderings are load-bearing.
 
 **Validate before parsing.** `pypdf` is a parser consuming hostile input. Do not hand it bytes that have not been checked.
 
@@ -62,6 +68,15 @@ The order in `ingest-interface.md` section 4 is not stylistic. Four orderings ar
 **Screen before indexing, never after.** Once a chunk is in the index, retrieval can surface it, and the gate has already failed. Section 3.3 of the threat model requires flagged documents to be held for review before indexing.
 
 **Validate in memory, then write to disk.** Persisting the upload before validating puts an unvalidated file inside the protected directory. At a 50 MB cap, holding the bytes in memory costs nothing.
+
+**Record last. The manifest entry is the commit point.** Nothing is stored or recorded until the vectors are on disk, and a failure after that rolls the index back. This one was learned from the repo rather than reasoned out in advance: `record()` used to run at the end of chunking, and the result was ten documents sitting in the manifest claiming a chunk count while no index existed at all. Re-uploading any of them would have reported `already_indexed` with a count the system could not serve.
+
+Two consequences worth stating, because both change what other parts of the system may assume:
+
+- **`already_indexed` means more than it used to** — the manifest knows these bytes *and* the index holds their vectors. An entry without vectors is treated as a document still needing indexing, so those ten entries heal on re-upload instead of needing a migration.
+- **The reverse drift is bounded too.** A run that dies between the index write and `record()` leaves vectors the manifest has never heard of. The next attempt at those bytes finds the manifest silent and the index occupied, and clears the orphan before re-indexing. `verify()` reports either kind of drift if it survives; `reindex_pending()` repairs the first and `delete_document()` the second.
+
+The same asymmetry governs deletion, in the other direction: vectors are purged and made durable **before** the manifest entry is dropped, because a crash the other way round leaves vectors retrieval still answers from — content the user asked to delete, which `verify()` can report but not name.
 
 ## 4. Security Rules
 
@@ -89,7 +104,7 @@ For scale, measured on the real decks: 11 pages and 2,217 extracted characters, 
 
 #### The wall-clock bound is not implemented, deliberately
 
-`PARSE_TIMEOUT_SECONDS` remains in `parser.py` as the documented intent, and nothing enforces it. No portable in-process implementation exists: `signal.alarm` is Unix-only and `pyproject.toml` commits to Windows, and a watchdog thread cannot kill the work it watches — pypdf would keep consuming CPU and memory after the "timeout" returned. That is a control in name only, and the manifest-placement argument in 4.3 applies to it: a control that cannot do its job is worse than a recorded gap, because the Round 2 report would claim it.
+There is no wall-clock bound in `parser.py`, and no constant standing in for one either — a `PARSE_TIMEOUT_SECONDS = 30` that nothing read was removed, because it implied a control that does not exist. The gap is recorded here and in section 8 instead. No portable in-process implementation exists: `signal.alarm` is Unix-only and `pyproject.toml` commits to Windows, and a watchdog thread cannot kill the work it watches — pypdf would keep consuming CPU and memory after the "timeout" returned. That is a control in name only, and the manifest-placement argument in 4.3 applies to it: a control that cannot do its job is worse than a recorded gap, because the Round 2 report would claim it.
 
 The gap is real and the other two bounds do not cover it. A file that spins inside `PdfReader()` construction produces no pages and no characters, so neither bound ever trips. Closing it needs a subprocess, which is TUT-55's call. Until then it is an accepted risk in section 8, not a control.
 
@@ -161,7 +176,7 @@ The four real leak paths in ingest:
 
 A gate that fails open is worse than no gate, because it produces the belief that screening ran when it silently did not.
 
-Related: enforce the 50 MB cap in `validator.py` even though Streamlit also caps it. The UI is not a trust boundary, and CLI ingestion for testing bypasses it entirely.
+Related: enforce the 50 MB cap in `validator.py` even though the desktop UI also checks it. The UI is not a trust boundary, and CLI ingestion for testing bypasses it entirely.
 
 ## 5. Empty Pages and the Silent Failure
 
@@ -217,7 +232,7 @@ The chunker is page-aligned, one chunk per page. A single `PageRecord` for a who
 
 So `parser` splits text into ~1500-character pages on blank lines, packing paragraphs in order. A paragraph longer than the target is hard-split at whitespace, because a text file that is one long wrapped block is common and is exactly the input a blank-line-only rule silently fails on.
 
-Splitting is structural, not editorial: no word is dropped or reordered, which `test_txt_pagination_loses_no_words` asserts. Two consequences worth recording: 1500 characters is a guess pending the embedding model (`ml` is not installed), and the effective ceiling for `.txt` is therefore `MAX_PAGES × 1500` = 750k characters, below `MAX_EXTRACTED_CHARS`.
+Splitting is structural, not editorial: no word is dropped or reordered, which `test_txt_pagination_loses_no_words` asserts. Two consequences worth recording: the effective ceiling for `.txt` is `MAX_PAGES × 1500` = 750k characters, below `MAX_EXTRACTED_CHARS`; and 1500 characters, originally a guess pending the embedding model, is now confirmed safe — `nomic-embed-text` has a 2048-token context (architecture doc 5.1) and 1500 characters is roughly 375 tokens, so the target stands with ~5.5× headroom.
 
 ## 6. Risk Traceability
 
@@ -236,6 +251,15 @@ For the Round 2 report: each control, the risk it serves, where it comes from, a
 | Screening runs before indexing | R1 | section 3.3 | A planted-instruction fixture is flagged and not indexed |
 | Screener never modifies text | R1 | section 3.3 | Flagged document text is byte-identical to input |
 | Metadata-only logging | R2 | section 4.1 | Log grep for a known document phrase returns nothing |
+| No `raise` inside an `except` handler | R2 | 4.5 | `tests/test_leak_invariants.py` fails on any, naming file and line |
+| No broad `except` renders the exception it caught | R2 | 4.5 | Same test; a narrow catch of our own error type is allowed |
+| Index and sidecar paired by a per-write token | R2 | index.py | Swapping one file of an equal-sized index is refused, not served |
+| A failed ingest leaves no trace | — | section 3 | `store`/`record` raising rolls the index back; nothing recorded, no vectors kept |
+| Manifest/index drift is detectable | R2 | section 3 | `--verify` names an entry with no vectors, and vectors with no entry |
+| Deletion removes vectors before the entry | R2 | section 3 | Deleted content is unsearchable; a crash cannot leave it answerable |
+| Every failure reaches the UI as an Outcome | — | interface 3 | A corrupt index or manifest yields one `Result`, never an exception |
+| Index refuses a changed embedding model or prefix | — | index.py | A stored index built with other settings will not load |
+| Vectors must be unit length before indexing | — | index.py | Unnormalised input is refused rather than ranked by magnitude |
 | Fail-closed on screener error | R1 | section 3.4 | An induced screener exception yields `flagged_injection`, not success |
 | `data/` permissions and gitignore | R2 | section 4.3 | `git check-ignore` covers `data/`; no commit contains it |
 
@@ -265,6 +289,19 @@ The **log grep is the highest-value single test here**, because it catches the e
 
 Note that `data/` is gitignored, so tests depending on the real lectures cannot run in CI or on a teammate's clone. Keep committed synthetic fixtures for the properties above, and guard real-material assertions so they skip when `data/documents/` is empty.
 
+### No security property may rest on a real deck alone
+
+Learned the hard way. The test asserting `ParseFailed` never quotes the document — the guard on the leak channel 4.5 is about — was written against the real decks only, so the skipif above fired on every clone and every CI runner. It had never once run outside the one machine holding the lectures, and it then broke on that machine too, from *adding data*: no code changed.
+
+Two things caused it, both worth knowing before writing another parser test:
+
+- **The decks are two different PDF generations.** `Lecture_1` to `Lecture 5` carry a classic xref table and one `trailer` keyword. `Lecture 6` to `Lecture 27` carry PDF 1.5 cross-reference streams and two. They are not interchangeable fixtures.
+- **Damaging a PDF is not as easy as it looks.** Replacing `trailer` with a *longer* string shifts every byte offset after it, and replacing only the first occurrence leaves the second intact — a cross-reference-stream PDF then recovers and parses cleanly, so the test passes while proving nothing. Replace with equal length, every occurrence; the phrase then also lands exactly where pypdf chokes, which is what gets it into pypdf's message in the first place.
+
+And because a sorted glob decides which deck `REAL_DECKS[0]` is, ` ` sorting before `_` moved the test from the first generation to the second. Real-deck assertions are parametrised over every deck now, so a new lecture widens the coverage instead of silently changing the subject.
+
+The resulting rule: **the synthetic fixture is the guard, and the real decks are the corroboration.** A synthetic PDF from pypdf's own writer reproduces the leak property exactly, so that test runs on every push on all three operating systems. It also asserts that pypdf *still* leaks the planted phrase into its own error, because the day that stops being true the test would keep passing while testing nothing.
+
 The planted-instruction PDF needed for the screener test is also the fixture TUT-43 needs for adversarial testing. Build it once.
 
 ## 8. Open Items
@@ -272,10 +309,12 @@ The planted-instruction PDF needed for the screener test is also the fixture TUT
 - **Flagged excerpt length** (TUT-18 against TUT-54). TUT-18 wants the user told what was flagged and where; TUT-54 and threat-model section 4.3 forbid the UI showing raw document content. A flagged excerpt *is* document text. Needs an explicit decision and a maximum length.
 - **The wall-clock parse bound is unenforced** (4.2). Accepted risk, not a control: no portable in-process implementation exists, and a file that spins inside `PdfReader()` construction is bounded by nothing. Needs either a subprocess under TUT-55 or an explicit decision to live with it. Do not let it be reported as a control while this item is open.
 - **No central logging configuration.** `parser._silence_pypdf_logger` disables pypdf's logger at import time, which is a module doing something global. It belongs in one application-level logging setup that also enforces the metadata-only rule in 4.5 for our own log calls.
-- **`TXT_PAGE_TARGET_CHARS` is a guess** (1500). The real constraint is the embedding model's context window, and the `ml` extra is not installed. Revisit with the model choice; it also sets the effective `.txt` size ceiling (5.2).
+- **A PDF page has no size cap** (TUT-67). Only `.txt` is bounded, by `TXT_PAGE_TARGET_CHARS` in the parser; a PDF page becomes one chunk at whatever length it extracts to. Not reachable on the course decks, whose worst page is 1122 characters, but reachable the moment a textbook PDF is uploaded. The cap still belongs in the chunker, where it applies to every source and not only `.txt`.
+
+  **No longer silent, though, which was the dangerous half.** `ingest/embedder.py` passes `truncate=False` on every call, so an over-long page is a refusal naming the page rather than a vector built from its leading tokens and cited as the whole page. Measured while building the embedder: under Ollama's default the vectors for `text` and for `text + anything` are *byte-identical* once the context fills, so the old behaviour had no failure surface whatsoever. Also measured: the cut is in tokens and the ratio is content-dependent — it landed near 12,000 characters for repetitive English prose, not the ~8000 this item previously assumed — so a character cap in the chunker is a belt that keeps users out of the error, and cannot be the control itself.
 - **Malicious file ingestion as R4** (TUT-63). Still undecided. Section 4.2 above holds either way.
 - **Process layout** (TUT-55). If ingest moves to its own process, section 3's ordering still holds but the call boundary becomes a wire format.
 - **DOCX is not implemented.** TUT-14 lists PDF, DOCX and TXT, but `python-docx` is not installed and no course material is DOCX. Accepting a file that cannot be parsed would surface as `parse_failed` and read like a corrupt document rather than a missing feature, so DOCX is rejected explicitly until the dependency lands.
-- **Embedding throughput is unmeasured.** The `ml` extra is not installed. Relevant once stages 5 and 6 exist.
-- **The flagged-review flow does not exist** (TUT-51). The CLI refuses a flagged document outright: nothing is stored, recorded or chunked. That is the fail-closed half of section 3.3; the "index anyway" decision needs the second entry point the interface doc's section 6 describes.
+- ~~**Embedding throughput is unmeasured.**~~ Measured 2026-11-07: `nomic-embed-text` on CPU runs ~13.2 chunks/s, steady from 10 to 100 chunks per call, so the ~250-chunk semester embeds in about 20 seconds. See architecture doc 5.1.
+- **The flagged-review flow does not exist** (TUT-51). `ingest_document()` refuses a flagged document outright: nothing is stored, recorded or indexed. That is the fail-closed half of section 3.3; the "index anyway" decision needs the second entry point the interface doc's section 6 describes. Note it is the orchestrator that refuses, not the CLI — the decision has to live below the front end, or each front end makes its own.
 - **`record()` takes a chunk count**, which the original TUT-17 signature did not. `Result.chunk_count` has to be reportable for `already_indexed`, and it is not derivable from the page count alone because empty pages are skipped.
