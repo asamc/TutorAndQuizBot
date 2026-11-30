@@ -13,18 +13,29 @@ Embedding goes through FakeBackend rather than Ollama, so these tests run with
 no model installed -- the same seam ingest_document(embedder=...) exists for.
 """
 
-import pathlib
-
-import pytest
-
 import hashlib
+import pathlib
+import sys
 
 import numpy as np
+import pytest
 
 from ingest import chunker, cli, manifest, pipeline, screener
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, Embedder, EmbeddingSpec
 from ingest.model import Chunk, PageRecord
 from ingest.parser import parse
+
+# Same gap and wording as tests/test_index.py. A skip here is a known hole in
+# R2 on Windows, not a pass: os.chmod there only toggles the read-only flag, so
+# data/documents and the manifest inherit the parent folder's ACL.
+posix_permissions_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason=(
+        "KNOWN GAP, not a pass: os.chmod on Windows only toggles the read-only "
+        "flag, so documents and the manifest are not owner-only there. Needs "
+        "Windows ACLs."
+    ),
+)
 
 DOCS = pathlib.Path(__file__).resolve().parents[1] / "data" / "documents"
 REAL_DECKS = sorted(DOCS.glob("*.pdf")) if DOCS.is_dir() else []
@@ -139,6 +150,7 @@ def test_storage_name_only_carries_an_accepted_suffix():
     )
 
 
+@posix_permissions_only
 def test_stored_document_and_dir_are_owner_only():
     stored = manifest.store(PDF_BYTES, "notes.pdf")
     assert oct(stored.stat().st_mode)[-3:] == "600"
@@ -160,10 +172,18 @@ def test_record_then_lookup_round_trip():
     assert entry["ingested_at"]
 
 
-def test_manifest_lives_outside_data_and_is_owner_only():
-    """Pipeline doc 4.3: the detector sits outside the blast radius."""
+def test_manifest_lives_outside_data():
+    """Pipeline doc 4.3: the detector sits outside the blast radius.
+
+    Split from the permission check below so this still runs on Windows.
+    """
     manifest.record(manifest.document_id(PDF_BYTES), "notes.pdf", 1, 1)
     assert manifest.DOCUMENT_DIR not in manifest.MANIFEST_PATH.parents
+
+
+@posix_permissions_only
+def test_manifest_is_owner_only():
+    manifest.record(manifest.document_id(PDF_BYTES), "notes.pdf", 1, 1)
     assert oct(manifest.MANIFEST_PATH.stat().st_mode)[-3:] == "600"
     assert oct(manifest.MANIFEST_DIR.stat().st_mode)[-3:] == "700"
 
@@ -472,6 +492,7 @@ def test_delete_then_reingest_is_a_fresh_ingest_not_already_indexed(tmp_path, ca
     assert len(manifest.entries()) == 1
 
 
+@posix_permissions_only
 def test_delete_leaves_the_manifest_owner_only(tmp_path, capsys):
     """A second writer for the manifest must keep record()'s 0600/0700."""
     for body in (CLEAN_TXT, CLEAN_TXT + b"Integrity is assured.\n"):
