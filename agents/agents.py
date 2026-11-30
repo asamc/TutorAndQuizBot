@@ -30,6 +30,7 @@ with a Sources list built from the retrieved chunks, not from the model.
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import secrets
 from pathlib import Path
@@ -39,6 +40,9 @@ from ingest import ingest_document, manifest
 from ingest.embedder import EmbeddingFailed, Embedder, OllamaBackend
 from ingest.index import INDEX_DIR, ChunkIndex, Hit, IndexFailed
 from ingest.model import Result
+from ingest.pipeline import Finding, FindingKind, verify
+from security import at_rest
+from security.input_guard import QuestionRejected, check_question
 from security.ollama_host import MESSAGE_HOST_REFUSED, OllamaHostRefused, ollama_client
 
 # Shown to the user, so they name a remedy, not an internal.
@@ -58,7 +62,50 @@ class ChatFailed(Exception):
 # Exception types whose message we wrote ourselves, so it is safe to show in
 # full. Anything else is shown by type name only: its message may quote
 # document bytes (docs/ingest-pipeline.md 4.5). Front ends catch these first.
-DISPLAY_SAFE_ERRORS = (ChatFailed, EmbeddingFailed, IndexFailed)
+DISPLAY_SAFE_ERRORS = (
+    ChatFailed,
+    EmbeddingFailed,
+    IndexFailed,
+    at_rest.AtRestFailed,
+    QuestionRejected,
+)
+
+# Metadata only (pipeline doc 4.5): pattern names, never question text.
+log = logging.getLogger("tutorandquizbot.input")
+
+# verify() findings that mean a document must not be served: its stored copy is
+# gone, fails to open, or no longer hashes to its id; or the index and the
+# signed manifest disagree about it.
+WITHHOLD = frozenset(
+    {
+        FindingKind.MISSING_BYTES,
+        FindingKind.TAMPERED,
+        FindingKind.HASH_MISMATCH,
+        FindingKind.COUNT_MISMATCH,
+        FindingKind.ORPHAN,
+    }
+)
+
+
+def startup_integrity_lines(knowledge: "KnowledgeBase") -> list[str]:
+    """What a front end prints at startup: withheld documents, or why the
+    store cannot be used at all. Never raises for our own error types."""
+    failure = None
+    try:
+        lines = knowledge.integrity_report()
+        return [f"[integrity] {line}" for line in lines]
+    except DISPLAY_SAFE_ERRORS as exc:
+        failure = str(exc)
+    return [f"[integrity] {failure}"]
+
+
+def integrity_line(finding: Finding) -> str:
+    """One display line for a withheld document: name, finding, remedy."""
+    name = finding.document_name or f"(unrecorded {(finding.doc_id or '')[:12]})"
+    return (
+        f"{name}: {finding.kind.value}, withheld from answers. "
+        "Run `python -m ingest.cli --verify` for details."
+    )
 
 
 def chat(model: str, messages: list[dict[str, str]]) -> str:
@@ -136,22 +183,44 @@ class KnowledgeBase:
             embedder if embedder is not None else Embedder(OllamaBackend(embedding_model))
         )
         self._index: ChunkIndex | None = None
+        self._withheld: list[Finding] = []
 
     def invalidate(self) -> None:
         """Drop the cached index, so the next retrieve sees new documents."""
         self._index = None
+        self._withheld = []
 
     def _loaded(self) -> ChunkIndex | None:
-        """The stored index, or None when nothing has been ingested yet.
+        """The stored index, integrity-checked, or None if nothing is ingested.
 
         Loaded against the live embedder's spec: an index built with another
-        model raises IndexFailed rather than ranking incomparable vectors.
+        model raises IndexFailed rather than ranking incomparable vectors. The
+        index itself is sealed, so an edited chunk fails here too.
+
+        Then every stored document is checked the way --verify checks it, and
+        any that fails is removed from the in-memory index -- never from disk,
+        so nothing is lost and --verify still sees it. A tampered or unsigned
+        manifest, or a missing key, raises before anything is served.
         """
         if self._index is None and ChunkIndex.exists(self.index_dir):
-            self._index = ChunkIndex.load(
-                self.index_dir, expected_spec=self.embedder.spec
-            )
+            index = ChunkIndex.load(self.index_dir, expected_spec=self.embedder.spec)
+            # Raises ManifestTampered, LegacyManifest or KeyUnavailable. verify()
+            # would turn those into a finding; here they must stop retrieval.
+            manifest.entries()
+            withheld = [
+                finding
+                for finding in verify(index_dir=self.index_dir)
+                if finding.kind in WITHHOLD
+            ]
+            for finding in withheld:
+                index.remove(finding.doc_id)
+            self._index, self._withheld = index, withheld
         return self._index
+
+    def integrity_report(self) -> list[str]:
+        """One line per document withheld by the startup check; [] when clean."""
+        self._loaded()
+        return [integrity_line(finding) for finding in self._withheld]
 
     def ingest(self, data: bytes, filename: str) -> Result:
         """Run one document through the pipeline; return its final Result.
@@ -248,6 +317,13 @@ class StudyBot:
         self.history: list[dict[str, str]] = []
 
     def ask(self, question: str) -> str:
+        # Length limit, control syntax removed, screened. Raises QuestionRejected.
+        checked = check_question(question)
+        question = checked.text
+        if checked.flags:
+            # Pattern names only: the question itself is never logged.
+            log.warning("question flagged: %s", ", ".join(checked.flags))
+
         matches = self.knowledge.retrieve(question, self.top_k)
         if matches:
             context = "\n\n".join(
@@ -267,7 +343,10 @@ class StudyBot:
         answer = chat(self.chat_model, messages)
         self.history.append({"role": "user", "content": question})
         self.history.append({"role": "assistant", "content": answer})
-        return answer + sources_footer(matches)
+        # The warning, like the footer, is added for the user and kept out of
+        # history, so the model never sees or learns to produce it.
+        prefix = f"{checked.warning}\n\n" if checked.warning else ""
+        return prefix + answer + sources_footer(matches)
 
 
 def files_message(context: str, question: str, token: str | None = None) -> str:
@@ -411,6 +490,14 @@ class StudyAssistant:
         """Names of the documents currently indexed, across sessions."""
         return self.knowledge.sources()
 
+    def integrity_report(self) -> list[str]:
+        """Run the startup integrity check; one line per withheld document.
+
+        Raises a DISPLAY_SAFE_ERRORS type when the store cannot be trusted at
+        all (tampered or unsigned manifest, no key, index refused).
+        """
+        return self.knowledge.integrity_report()
+
 
 def ask_and_print(bot: StudyBot, prompt: str) -> bool:
     """Print the bot's answer, or a display-safe error. True on success."""
@@ -440,6 +527,8 @@ def main():
         parser.error("--top-k must be at least 1")
 
     knowledge = KnowledgeBase(args.embedding_model)
+    for line in startup_integrity_lines(knowledge):
+        print(line)
     if args.files:
         for line in knowledge.add_files(args.files):
             print(line)

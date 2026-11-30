@@ -18,16 +18,39 @@ import pytest
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, EmbeddingSpec
 from ingest.index import (
     FORMAT_VERSION,
+    MESSAGE_KEY_UNAVAILABLE,
+    MESSAGE_LEGACY,
     MESSAGE_MISMATCH,
+    MESSAGE_TAMPERED,
     MESSAGE_UNIDENTIFIED,
     SIDECAR_NAME,
     VECTORS_NAME,
     ChunkIndex,
     IndexFailed,
+    _write_blob,
+    read_sealed_file,
 )
 from ingest.model import Chunk
+from security import at_rest
 
 DIM = 4
+
+
+def read_sidecar(directory) -> dict:
+    """The sidecar's JSON, decrypted the way load() decrypts it."""
+    _, plaintext = read_sealed_file(directory / SIDECAR_NAME)
+    return json.loads(plaintext)
+
+
+def rewrite_sidecar(directory, sidecar: dict) -> None:
+    """Re-seal an edited sidecar under its own header.
+
+    Simulates someone who holds the key, which is the only way to produce a
+    sidecar that opens. Used to prove the structural checks behind the seal
+    still refuse what they refused before encryption.
+    """
+    generation, _ = read_sealed_file(directory / SIDECAR_NAME)
+    _write_blob(directory / SIDECAR_NAME, json.dumps(sidecar).encode(), generation)
 
 
 def spec(**overrides) -> EmbeddingSpec:
@@ -370,10 +393,9 @@ def test_an_index_cannot_be_created_without_a_model_digest():
 def test_a_stored_index_with_no_digest_is_refused(tmp_path):
     """A legacy index stamped before this rule, read with or without a spec."""
     populated().save(tmp_path)
-    path = tmp_path / SIDECAR_NAME
-    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar = read_sidecar(tmp_path)
     sidecar["spec"]["digest"] = ""
-    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    rewrite_sidecar(tmp_path, sidecar)
 
     for expected in (None, spec(digest="")):
         with pytest.raises(IndexFailed) as excinfo:
@@ -405,10 +427,9 @@ def test_loading_without_an_expected_spec_still_reads_the_stored_one(tmp_path):
 
 def test_an_unknown_format_version_is_refused(tmp_path):
     populated().save(tmp_path)
-    path = tmp_path / SIDECAR_NAME
-    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar = read_sidecar(tmp_path)
     sidecar["format_version"] = FORMAT_VERSION + 1
-    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    rewrite_sidecar(tmp_path, sidecar)
     with pytest.raises(IndexFailed):
         ChunkIndex.load(tmp_path)
 
@@ -470,19 +491,21 @@ def test_every_write_stamps_a_new_generation(tmp_path):
     compares equal to a current one."""
     index = populated()
     index.save(tmp_path)
-    first = json.loads((tmp_path / SIDECAR_NAME).read_text(encoding="utf-8"))["generation"]
+    first = read_sidecar(tmp_path)["generation"]
     index.add("ccc", [chunk("c.pdf")], unit(0, 0, 0, 1))
     index.save(tmp_path)
-    second = json.loads((tmp_path / SIDECAR_NAME).read_text(encoding="utf-8"))["generation"]
+    second = read_sidecar(tmp_path)["generation"]
     assert first != second
     assert len(second) == 32
 
 
 def test_the_vectors_file_carries_the_same_token_as_the_sidecar(tmp_path):
+    """On the plain headers of both files, and inside the sealed sidecar."""
     populated().save(tmp_path)
-    sidecar = json.loads((tmp_path / SIDECAR_NAME).read_text(encoding="utf-8"))
-    header = (tmp_path / VECTORS_NAME).read_bytes().split(b"\n", 1)[0]
-    assert header.decode() == sidecar["generation"]
+    sidecar = read_sidecar(tmp_path)
+    for name in (SIDECAR_NAME, VECTORS_NAME):
+        header = (tmp_path / name).read_bytes().split(b"\n", 1)[0]
+        assert header.decode() == sidecar["generation"]
 
 
 @pytest.mark.parametrize(
@@ -490,10 +513,9 @@ def test_the_vectors_file_carries_the_same_token_as_the_sidecar(tmp_path):
 )
 def test_a_malformed_generation_token_is_refused(tmp_path, token):
     populated().save(tmp_path)
-    path = tmp_path / SIDECAR_NAME
-    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar = read_sidecar(tmp_path)
     sidecar["generation"] = token
-    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    rewrite_sidecar(tmp_path, sidecar)
     with pytest.raises(IndexFailed):
         ChunkIndex.load(tmp_path)
 
@@ -512,10 +534,9 @@ def test_a_vectors_file_with_no_header_is_refused(tmp_path):
 
 def test_an_id_counter_that_would_reuse_a_live_id_is_refused(tmp_path):
     populated().save(tmp_path)
-    path = tmp_path / SIDECAR_NAME
-    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar = read_sidecar(tmp_path)
     sidecar["next_id"] = 1  # id 1 and 2 are in use
-    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    rewrite_sidecar(tmp_path, sidecar)
     with pytest.raises(IndexFailed):
         ChunkIndex.load(tmp_path)
 
@@ -524,11 +545,10 @@ def test_a_sidecar_missing_a_citation_field_is_refused(tmp_path):
     """A record without a page number cannot be cited, so it is not loadable
     rather than loadable-and-uncitable."""
     populated().save(tmp_path)
-    path = tmp_path / SIDECAR_NAME
-    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar = read_sidecar(tmp_path)
     first = next(iter(sidecar["records"]))
     del sidecar["records"][first]["page_number"]
-    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    rewrite_sidecar(tmp_path, sidecar)
     with pytest.raises(IndexFailed):
         ChunkIndex.load(tmp_path)
 
@@ -594,9 +614,12 @@ def test_a_library_error_does_not_survive_on_the_exception_chain(tmp_path):
     assert excinfo.value.__context__ is None
 
 
-def test_the_sidecar_is_what_holds_document_text(tmp_path):
-    """Recorded as a test because it is what TUT-49 has to encrypt, and what
-    makes data/index/ an R2 asset rather than just derived data."""
+# ---------------------------------------------------------------------------
+# Encryption at rest. Threat model 4.3 and 4.5, TUT-49
+# ---------------------------------------------------------------------------
+
+
+def planted_index(tmp_path):
     index = ChunkIndex.create(spec())
     index.add(
         "aaa",
@@ -604,8 +627,108 @@ def test_the_sidecar_is_what_holds_document_text(tmp_path):
         unit(1, 0, 0, 0),
     )
     index.save(tmp_path)
-    assert PLANTED_PHRASE in (tmp_path / SIDECAR_NAME).read_text(encoding="utf-8")
-    assert PLANTED_PHRASE.encode() not in (tmp_path / VECTORS_NAME).read_bytes()
+    return index
+
+
+def test_document_text_is_in_the_sidecar_only_once_decrypted(tmp_path):
+    """The sidecar is what holds document text, which is why it is sealed."""
+    planted_index(tmp_path)
+    _, plaintext = read_sealed_file(tmp_path / SIDECAR_NAME)
+    assert PLANTED_PHRASE.encode() in plaintext
+    for name in (SIDECAR_NAME, VECTORS_NAME):
+        assert PLANTED_PHRASE.encode() not in (tmp_path / name).read_bytes()
+
+
+def test_copied_index_files_cannot_be_read_without_the_key(tmp_path):
+    """Threat model 4.5: copy the index elsewhere, confirm it is unreadable."""
+    planted_index(tmp_path / "original")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    for name in (SIDECAR_NAME, VECTORS_NAME):
+        (copy / name).write_bytes((tmp_path / "original" / name).read_bytes())
+
+    at_rest.set_key_provider(at_rest.StaticKeyProvider())  # another machine's key
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(copy)
+    assert str(excinfo.value) == MESSAGE_TAMPERED
+
+
+@pytest.mark.parametrize("name", [SIDECAR_NAME, VECTORS_NAME])
+def test_one_changed_byte_in_either_file_is_refused_as_tampered(tmp_path, name):
+    """Before encryption an edited chunk text was served as course material
+    with a correct citation, and nothing noticed."""
+    planted_index(tmp_path)
+    raw = bytearray((tmp_path / name).read_bytes())
+    raw[-5] ^= 0x01
+    (tmp_path / name).write_bytes(bytes(raw))
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path)
+    assert str(excinfo.value) == MESSAGE_TAMPERED
+
+
+def test_a_sealed_body_moved_into_the_other_file_is_refused(tmp_path):
+    """The file name is part of what is authenticated."""
+    planted_index(tmp_path)
+    sidecar = (tmp_path / SIDECAR_NAME).read_bytes()
+    (tmp_path / VECTORS_NAME).write_bytes(sidecar)
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path)
+    assert str(excinfo.value) == MESSAGE_TAMPERED
+
+
+def test_a_relabelled_generation_header_is_refused(tmp_path):
+    """Rewriting the plain header to pair a stale file with a current one
+    fails, because the generation is part of what is authenticated."""
+    index = populated()
+    index.save(tmp_path)
+    stale = (tmp_path / VECTORS_NAME).read_bytes()
+    index.add("ccc", [chunk("c.pdf")], unit(0, 0, 0, 1))
+    index.save(tmp_path)
+    current_header = (tmp_path / SIDECAR_NAME).read_bytes().split(b"\n", 1)[0]
+    _, body = stale.split(b"\n", 1)
+    (tmp_path / VECTORS_NAME).write_bytes(current_header + b"\n" + body)
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path)
+    assert str(excinfo.value) == MESSAGE_TAMPERED
+
+
+def test_a_plaintext_index_from_the_old_version_gets_the_reset_message(tmp_path):
+    """Format 1 wrote the sidecar as bare JSON and the vectors file with an
+    unsealed body. Refused with the remedy rather than as 'corrupt'."""
+    import faiss
+
+    legacy = {"format_version": 1, "generation": "a" * 32, "records": {}}
+    (tmp_path / SIDECAR_NAME).write_text(json.dumps(legacy), encoding="utf-8")
+    bare = bytes(faiss.serialize_index(faiss.IndexIDMap2(faiss.IndexFlatIP(DIM))))
+    (tmp_path / VECTORS_NAME).write_bytes(b"a" * 32 + b"\n" + bare)
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path)
+    assert str(excinfo.value) == MESSAGE_LEGACY
+
+
+class _NoKey:
+    def master_key(self):
+        raise at_rest.KeyUnavailable()
+
+
+def test_no_key_refuses_to_load_with_the_keychain_message(tmp_path):
+    planted_index(tmp_path)
+    at_rest.set_key_provider(_NoKey())
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path)
+    assert str(excinfo.value) == MESSAGE_KEY_UNAVAILABLE
+    assert excinfo.value.__context__ is None
+
+
+def test_no_key_refuses_to_save_and_leaves_nothing_on_disk(tmp_path):
+    """Never a plaintext fallback, and never a half-written file."""
+    at_rest.set_key_provider(_NoKey())
+    index = ChunkIndex.create(spec())
+    index.add("aaa", [chunk()], unit(1, 0, 0, 0))
+    with pytest.raises(IndexFailed) as excinfo:
+        index.save(tmp_path / "index")
+    assert str(excinfo.value) == MESSAGE_KEY_UNAVAILABLE
+    assert list((tmp_path / "index").iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

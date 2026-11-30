@@ -24,6 +24,7 @@ from ingest import chunker, cli, manifest, pipeline, screener
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, Embedder, EmbeddingSpec
 from ingest.model import Chunk, PageRecord
 from ingest.parser import parse
+from security import at_rest
 
 # Same gap and wording as tests/test_index.py. A skip here is a known hole in
 # R2 on Windows, not a pass: os.chmod there only toggles the read-only flag, so
@@ -139,7 +140,8 @@ def test_hostile_filename_never_escapes_the_document_dir(filename):
 
     stored = manifest.store(PDF_BYTES, filename)
     assert stored.parent == manifest.DOCUMENT_DIR
-    assert stored.read_bytes() == PDF_BYTES
+    assert stored.read_bytes() != PDF_BYTES, "stored copies are sealed"
+    assert manifest.read_stored(manifest.document_id(PDF_BYTES)) == PDF_BYTES
 
 
 def test_storage_name_only_carries_an_accepted_suffix():
@@ -390,7 +392,7 @@ def test_verify_flags_a_tampered_stored_document(tmp_path, capsys):
     stored.write_bytes(CLEAN_TXT.replace(b"Confidentiality", b"Tampered-with!!"))
 
     assert cli.verify_stored() is False
-    assert "MISMATCH" in capsys.readouterr().out
+    assert "TAMPERED" in capsys.readouterr().out
 
 
 def test_verify_passes_for_an_untouched_document(tmp_path, capsys):
@@ -792,3 +794,58 @@ def test_derived_views_are_skipped_for_ordinary_pages():
     """Clean documents stay at a single pass; the extra views are opt-in."""
     assert len(screener._views("Confidentiality, integrity, availability.")) == 1
     assert len(screener._views(f"ins{ZWJ}tructions")) == 2
+
+
+# --------------------------------------------------------------------------
+# --reset-store: the way out of a legacy store or a lost key
+# --------------------------------------------------------------------------
+
+
+def test_reset_store_removes_what_ingest_wrote_and_nothing_else(tmp_path, capsys):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(CLEAN_TXT)
+    ingest(path)
+    # A lecture deck sitting in data/documents under its own name: not ours.
+    deck = manifest.DOCUMENT_DIR / "Lecture_1_slides.pdf"
+    deck.write_bytes(PDF_BYTES)
+
+    assert cli.reset_store(assume_yes=True) is True
+    assert not manifest.MANIFEST_PATH.exists()
+    assert not any((tmp_path / "data" / "index").iterdir())
+    assert [p.name for p in manifest.DOCUMENT_DIR.iterdir()] == ["Lecture_1_slides.pdf"]
+    assert deck.read_bytes() == PDF_BYTES
+
+
+def test_reset_store_needs_no_key(tmp_path, capsys):
+    """It is the remedy when the key is gone, so it cannot depend on it."""
+    path = tmp_path / "notes.txt"
+    path.write_bytes(CLEAN_TXT)
+    ingest(path)
+
+    class NoKey:
+        def master_key(self):
+            raise at_rest.KeyUnavailable()
+
+    at_rest.set_key_provider(NoKey())
+    assert cli.main(["--reset-store", "--yes"]) == 0
+    assert not manifest.MANIFEST_PATH.exists()
+
+
+def test_reset_store_refuses_without_yes_when_not_interactive(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "notes.txt"
+    path.write_bytes(CLEAN_TXT)
+    ingest(path)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+
+    assert cli.reset_store(assume_yes=False) is False
+    assert manifest.MANIFEST_PATH.exists()
+
+
+def test_a_legacy_manifest_is_one_line_with_the_remedy_not_a_traceback(capsys):
+    manifest.MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
+    manifest.MANIFEST_PATH.write_text('{"abc": {"document_name": "x"}}', encoding="utf-8")
+
+    assert cli.main(["--list"]) == 1
+    out = capsys.readouterr().out
+    assert out.strip() == f"error: {manifest.MESSAGE_LEGACY_MANIFEST}"
+    assert "--reset-store" in out

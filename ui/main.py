@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QSplitter, QVBoxLayout, QWidget,
 )
 
-from agents.agents import DISPLAY_SAFE_ERRORS, StudyAssistant
+from agents.agents import DISPLAY_SAFE_ERRORS, StudyAssistant, startup_integrity_lines
 from ingest.validator import ACCEPTED_SUFFIXES, MAX_UPLOAD_BYTES
 
 # From the validator, so the dialog cannot offer a type the pipeline rejects.
@@ -298,6 +298,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Ready")
         self.write_log("Ready")
 
+        # Integrity check of the stored documents, off the GUI thread because
+        # it asks Ollama which embedding model is loaded. Withheld documents,
+        # or the reason the store cannot be used, land in the console.
+        self.start_agent_task(
+            "i", lambda: startup_integrity_lines(self.assistant.knowledge)
+        )
+
     def make_window(self):
         # The top part always contains Tutor and Quiz side by side.
         self.tutor = ChatPanel("Tutor")
@@ -506,6 +513,9 @@ class MainWindow(QMainWindow):
             self.quiz.history.append(("assistant", message))
             self.quiz.add_message("assistant", message)
             self.write_log(f"Quiz: response received ({elapsed:.0f}s)")
+        elif header == "i":
+            for line in payload or ["[integrity] stored documents check out"]:
+                self.write_log(line)
         elif header == "f":
             if payload is None:
                 self.write_log("Files ingested")

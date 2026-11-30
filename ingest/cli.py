@@ -11,21 +11,26 @@ which is what a UI would do.
     uv run python -m ingest.cli --reindex
     uv run python -m ingest.cli --delete 83e080edc119614d
     uv run python -m ingest.cli --delete --all
+    uv run python -m ingest.cli --reset-store
 
 Ingesting needs Ollama on loopback. --list, --verify and --delete deliberately
-do not: "what do I have" and "get rid of this" must not depend on a model.
+do not: "what do I have" and "get rid of this" must not depend on a model. All
+of them need the keychain key, since the index and documents are sealed and the
+manifest is signed. --reset-store does not: it is the way out when the store
+was written by the old unencrypted version, or the key is gone for good.
 
 Never run this under sudo. Nothing here needs root, and one elevated run leaves
 root-owned artifacts that a later --delete cannot remove.
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 from ingest import manifest
 from ingest.embedder import Embedder
-from ingest.index import INDEX_DIR, ChunkIndex, IndexFailed
+from ingest.index import INDEX_DIR, SIDECAR_NAME, VECTORS_NAME, ChunkIndex, IndexFailed
 from ingest.model import Outcome, Progress, Result
 from ingest.pipeline import (
     Finding,
@@ -35,9 +40,15 @@ from ingest.pipeline import (
     reindex_pending,
     verify,
 )
+from security import at_rest
 
 
 SUCCESSFUL = (Outcome.INDEXED, Outcome.ALREADY_INDEXED)
+
+# What manifest.storage_name produces, plus an interrupted write's temporary.
+# Anything else in data/documents -- lecture decks under their own names -- was
+# not written by ingest and is never touched by --reset-store.
+_STORED_NAME = re.compile(r"[0-9a-f]{64}(?:\.pdf|\.txt)?(?:\.tmp)?")
 
 
 def render(event: Progress | Result) -> None:
@@ -144,6 +155,10 @@ def render_finding(finding: Finding) -> None:
         FindingKind.OK: f"  ok        {name}  {finding.indexed_chunks} chunks indexed",
         FindingKind.MISSING_BYTES: (
             f"  missing   {name} ({(finding.doc_id or '')[:16]}) -- no stored bytes"
+        ),
+        FindingKind.TAMPERED: (
+            f"  TAMPERED  {name} ({(finding.doc_id or '')[:16]}) -- stored copy "
+            "failed its integrity check; it is withheld from answers"
         ),
         FindingKind.HASH_MISMATCH: (
             f"  MISMATCH  {name} ({(finding.doc_id or '')[:16]}) -- bytes changed "
@@ -278,7 +293,76 @@ def delete_documents(
     return True
 
 
+def reset_targets(index_dir: Path | None = None) -> list[Path]:
+    """Every file --reset-store would remove: what ingest wrote, nothing else.
+
+    Found by name, not through the manifest or the index, because the point is
+    to work when neither can be read.
+    """
+    index_dir = index_dir if index_dir is not None else INDEX_DIR
+    targets = [
+        index_dir / name
+        for base in (SIDECAR_NAME, VECTORS_NAME)
+        for name in (base, base + ".tmp")
+        if (index_dir / name).is_file()
+    ]
+    if manifest.DOCUMENT_DIR.is_dir():
+        targets += sorted(
+            path
+            for path in manifest.DOCUMENT_DIR.iterdir()
+            if path.is_file() and _STORED_NAME.fullmatch(path.name)
+        )
+    for path in (manifest.MANIFEST_PATH, manifest.MANIFEST_PATH.with_suffix(".tmp")):
+        if path.is_file():
+            targets.append(path)
+    return targets
+
+
+def reset_store(assume_yes: bool, *, index_dir: Path | None = None) -> bool:
+    """Remove the index, the stored documents and the manifest. True on success.
+
+    The keychain key is left alone: it is reused for the fresh store, and
+    deleting it would be a separate, deliberate act.
+    """
+    targets = reset_targets(index_dir)
+    if not targets:
+        print("nothing to reset")
+        return True
+
+    print(f"{len(targets)} file(s) will be removed:")
+    for path in targets:
+        print(f"  {path}")
+    print("Your own copies of the documents are not touched. Ingest them again afterwards.")
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            print("refusing to reset without --yes when stdin is not a terminal")
+            return False
+        if input("reset the store? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing removed")
+            return True
+
+    for path in targets:
+        path.unlink(missing_ok=True)
+    print(f"  -> {len(targets)} file(s) removed")
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Parse arguments and run one command. Our own errors become one line."""
+    ap = _parser()
+    args = ap.parse_args(argv)
+    failure = None
+    try:
+        return _run(ap, args)
+    except (IndexFailed, at_rest.AtRestFailed) as exc:
+        # Ours, fixed and display-safe: a tampered or legacy store, or no key.
+        failure = str(exc)
+    print(f"error: {failure}")
+    return 1
+
+
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Run the ingest pipeline on a file.")
     ap.add_argument("paths", nargs="*", type=Path, help="PDF or TXT files to ingest")
     ap.add_argument("--chunks", action="store_true", help="print each chunk's citation")
@@ -302,9 +386,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--all", action="store_true", help="with --delete: every recorded document"
     )
+    ap.add_argument(
+        "--reset-store",
+        action="store_true",
+        help="remove the index, stored documents and manifest (needs no key)",
+    )
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
-    args = ap.parse_args(argv)
+    return ap
 
+
+def _run(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.reset_store:
+        return 0 if reset_store(args.yes) else 1
     if args.list:
         show_manifest()
         return 0
@@ -322,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--all only makes sense with --delete")
     if not args.paths:
         ap.error(
-            "give at least one file, or --list / --verify / --reindex / --delete"
+            "give at least one file, or --list / --verify / --reindex / --delete / --reset-store"
         )
 
     ok = True

@@ -262,6 +262,12 @@ For the Round 2 report: each control, the risk it serves, where it comes from, a
 | Vectors must be unit length before indexing | — | index.py | Unnormalised input is refused rather than ranked by magnitude |
 | Fail-closed on screener error | R1 | section 3.4 | An induced screener exception yields `flagged_injection`, not success |
 | `data/` permissions and gitignore | R2 | section 4.3 | `git check-ignore` covers `data/`; no commit contains it |
+| Index and stored documents sealed with AES-256-GCM, key in the OS keychain | R2 | threat model 4.3, TUT-49 | Copied index files do not open under another key; no plaintext chunk text on disk after a save |
+| Sealing authenticates what retrieval serves | R2 | threat model 4.3 | One changed byte in either index file, or a body moved between files, is refused as tampered |
+| Manifest signed with an HMAC key derived from the keychain key | R2 | threat model 4.3 | An edited entry, a removed signature, or another key's signature is refused |
+| Startup integrity check withholds failing documents | R2 | agents/agents.py | A tampered or missing stored copy is excluded from retrieval and named at startup |
+| No keychain means refusal, never a key file | R2 | threat model 4.3 | Ingest with no key stores nothing; no file is written in its place |
+| Typed questions length-limited, control tokens removed, screened | R1 | threat model 3.3 | Chat-template tokens never reach the model; a flagged question is answered with a warning and logged by pattern name only |
 
 Section 3.4 of the threat model already concedes that model-level defences are probabilistic and that output filtering can miss paraphrase. Nothing in this pipeline changes that; these controls reduce the attack surface around it.
 
