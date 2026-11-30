@@ -15,6 +15,7 @@ no model installed -- the same seam ingest_document(embedder=...) exists for.
 
 import hashlib
 import pathlib
+import re
 import sys
 
 import numpy as np
@@ -39,7 +40,13 @@ posix_permissions_only = pytest.mark.skipif(
 )
 
 DOCS = pathlib.Path(__file__).resolve().parents[1] / "data" / "documents"
-REAL_DECKS = sorted(DOCS.glob("*.pdf")) if DOCS.is_dir() else []
+# Lecture decks under their own names only. The hash-named files beside them
+# are ingest's stored copies, sealed with AES-256-GCM, so they are not PDFs.
+REAL_DECKS = (
+    sorted(p for p in DOCS.glob("*.pdf") if not re.fullmatch(r"[0-9a-f]{64}\.pdf", p.name))
+    if DOCS.is_dir()
+    else []
+)
 
 needs_real_decks = pytest.mark.skipif(
     not REAL_DECKS, reason="data/documents is gitignored and empty on this clone"
