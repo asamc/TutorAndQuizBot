@@ -1,7 +1,8 @@
 name: CI
 
-# Scope note: no linting yet, and no test of the agents or retrieval, which do
-# not exist. This workflow enforces secret scanning (docs/threat-model.md 4.3),
+# Scope note: no linting yet. The agent and retrieval tests run against fake
+# embedding and chat backends, so nothing here contacts a real model; tests that
+# need Ollama or real decks skip. This workflow enforces secret scanning (docs/threat-model.md 4.3),
 # guards dependency drift, runs the test suite, and verifies the environment
 # builds on all three team operating systems.
 

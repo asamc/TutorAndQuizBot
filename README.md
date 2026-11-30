@@ -40,19 +40,20 @@ Work is tracked in Jira: [TutorAndQuizBot board](https://alejoserubio.atlassian.
 ```
 TutorAndQuizBot/
 ├── agents/
-│   ├── quiz_bot/      # Quiz Agent: question generation, grading, feedback
-│   └── tutor/         # Tutor Agent: Q&A with citations
+│   ├── agents.py      # TutorBot, QuizBot, retrieval, citations, StudyAssistant API
+│   ├── quiz_bot/      # Empty placeholder (planned: server-side quiz answer store)
+│   └── tutor/         # Empty placeholder
 ├── data/
 │   ├── documents/     # Ingested course files (gitignored, never committed)
-│   └── index/         # Vector database and embedding cache (encrypted at rest)
+│   └── index/         # faiss vectors + chunk sidecar (plaintext, owner-only; TUT-49)
 ├── docs/
 │   ├── architecure.md     # System architecture and data flow
 │   └── threat-model.md    # Attack surface, risks, and mitigations
-├── ingest/            # Document parsing, chunking (one per page), hashing, indexing
-├── llm/               # Local Llama model loading and inference wrapper
-├── security/          # Prompt-injection filters, output redaction, encryption, key handling
+├── ingest/            # Validation, parsing, injection screening, chunking, hashing, indexing
+├── llm/               # Ollama wrapper (not yet used by agents.py)
+├── security/          # Injection pattern list used by the ingest screener
 ├── tests/             # Unit tests and adversarial test cases
-├── ui/                # Central web interface (chat, quiz, upload)
+├── ui/                # Desktop (Qt) interface: chat, quiz, upload
 ├── README.md
 └── SETUP.md           # Every command: environment, hooks, ingest, tests
 ```
@@ -61,13 +62,13 @@ TutorAndQuizBot/
 
 | Directory | Responsibility |
 |---|---|
-| `agents/tutor` | Retrieves context, answers questions, attaches citations |
-| `agents/quiz_bot` | Builds quizzes, checks answers, returns feedback with citations |
-| `data/documents` | Source files as ingested; access restricted to the service account |
-| `data/index` | Vector store and embeddings; encrypted when not in use |
-| `ingest` | Converts PDF/DOCX/TXT to text, chunks it, computes SHA-256 hashes, writes to the index |
-| `llm` | Wraps the local Llama runtime; no outbound network calls |
-| `security` | Injection screening, output filtering for verbatim quotes and internal IDs, key loading |
+| `agents/agents.py` | Retrieves context, runs TutorBot and QuizBot (prompt-only; quiz answers live in chat history), appends a Sources list built from retrieved chunks |
+| `agents/quiz_bot`, `agents/tutor` | Empty packages, reserved for the planned split |
+| `data/documents` | Source files as ingested, named by SHA-256; owner-only on macOS/Linux |
+| `data/index` | Vector store and chunk text; **not yet encrypted** (TUT-49), owner-only on macOS/Linux |
+| `ingest` | Validates PDF/TXT, parses, screens for injection, chunks, hashes (SHA-256), embeds, writes to the index |
+| `llm` | Wrapper over the local Ollama runtime; no outbound network calls |
+| `security` | Injection pattern list. Output filtering and user-message screening are not written yet |
 | `tests` | Adversarial prompts, traffic-verification scripts, integrity checks |
 | `ui` | Single interface for queries, quiz sessions, and document upload |
 
@@ -136,8 +137,9 @@ Expect slower results on a machine with fewer cores, and faster on Apple Silicon
   confirm it) and no component makes outbound calls.
 - Every upload is validated, then screened for prompt injection, before anything is indexed. A
   flagged document is never stored, so retrieval cannot return it.
-- Document SHA-256 hashes are recorded at ingest. They are re-checked when the same document is
-  uploaded again and by `uv run python -m ingest.cli --verify`, not on every load.
+- Document SHA-256 hashes are recorded at ingest. Stored copies are re-hashed only by
+  `uv run python -m ingest.cli --verify` and before a reindex, not on every load or query.
+  Re-uploading a document is a duplicate check on the new bytes, not a check of the stored copy.
 - **The index is not yet encrypted at rest** (TUT-49). `ingest/index.py` sends all persistence
   through two seams so encryption can wrap them, and `keyring` and `cryptography` are already
   dependencies, but the encryption itself is not written. Until it is, `data/index/` holds
