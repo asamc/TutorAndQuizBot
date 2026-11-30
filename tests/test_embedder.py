@@ -552,6 +552,25 @@ def test_a_400_becomes_input_too_long_specifically():
 # ---------------------------------------------------------------------------
 
 
+def test_a_remote_ollama_host_is_refused_before_any_client_exists(monkeypatch):
+    """Embed calls carry whole chunks, so they get the same loopback rule."""
+    import ollama
+
+    from security import ollama_host
+
+    built = []
+    monkeypatch.setattr(ollama, "Client", lambda *a, **k: built.append(k))
+    ollama_host._client_for.cache_clear()
+    monkeypatch.setenv("OLLAMA_HOST", "192.168.1.5")
+
+    backend = OllamaBackend()  # Constructing must not raise: the UI does this at startup.
+    with pytest.raises(EmbeddingFailed) as excinfo:
+        backend.spec()
+    assert str(excinfo.value) == ollama_host.MESSAGE_HOST_REFUSED
+    assert excinfo.value.__context__ is None
+    assert built == []
+
+
 def _ollama_ready() -> bool:
     try:
         import ollama

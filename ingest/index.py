@@ -17,10 +17,22 @@ Four structural points:
   pair that disagrees. Counting vectors is not enough: two indexes with the same
   chunk count can have their vector files swapped, and the result loads happily
   while citing the wrong document at similarity 1.0.
-- All persistence goes through _read_blob/_write_blob, so encryption at rest
-  becomes a wrapper rather than a rewrite.
+- All persistence goes through _read_blob/_write_blob, which seal each file with
+  AES-256-GCM (security/at_rest.py, threat model 4.3).
 
-The sidecar holds document text at rest: 0600 in a 0700 directory, gitignored.
+On disk each file is `<generation>\\n` followed by a sealed blob whose context is
+the file's name and that generation. So the token pair is compared before
+anything is decrypted, a file moved into the other's place fails to open, and a
+file swapped for an older sealed copy of itself fails too unless its partner is
+swapped with it. One changed byte anywhere fails to open, which is what makes
+the sidecar's chunk text tamper-evident: it is what retrieval serves.
+
+Not detected here: replacing *both* files with an older, genuine, consistent
+pair. That needs old sealed copies, and the startup check in agents/agents.py
+reports the resulting drift against the signed manifest.
+
+The sidecar holds document text, so it is sealed as well as being 0600 in a
+0700 directory and gitignored.
 """
 
 from __future__ import annotations
@@ -37,6 +49,7 @@ import numpy as np
 
 from ingest.embedder import EmbeddingSpec
 from ingest.model import Chunk
+from security import at_rest
 
 # The index half of "every write under data/ lives in one place"; manifest.py
 # is the documents half.
@@ -44,8 +57,9 @@ INDEX_DIR = Path("data/index")
 VECTORS_NAME = "vectors.faiss"
 SIDECAR_NAME = "sidecar.json"
 
-# Bumped when the sidecar layout changes; an unknown version is refused.
-FORMAT_VERSION = 1
+# Bumped when the on-disk layout changes; an unknown version is refused.
+# 2: both files sealed with AES-256-GCM.
+FORMAT_VERSION = 2
 
 # Loose enough for float32 rounding, tight enough to catch raw vectors.
 NORM_TOLERANCE = 1e-3
@@ -62,6 +76,20 @@ MESSAGE_MISMATCH = (
     "The search index was built with different embedding settings and cannot "
     "be used. Rebuild it to continue."
 )
+MESSAGE_UNIDENTIFIED = (
+    "The embedding model could not be identified, so the search index cannot "
+    "be checked. Make sure Ollama is running and try again."
+)
+MESSAGE_TAMPERED = (
+    "The search index failed its integrity check. It may have been modified or "
+    "damaged. Run --verify, or rebuild it with --reset-store."
+)
+MESSAGE_LEGACY = (
+    "The search index was built by an older, unencrypted version. Run "
+    "`python -m ingest.cli --reset-store`, then ingest your documents again."
+)
+# The keychain message as-is: the remedy is the same wherever it surfaces.
+MESSAGE_KEY_UNAVAILABLE = at_rest.MESSAGE_KEY_UNAVAILABLE
 
 
 class IndexFailed(Exception):
@@ -107,6 +135,7 @@ class ChunkIndex:
     @classmethod
     def create(cls, spec: EmbeddingSpec) -> ChunkIndex:
         """An empty index bound to one embedder's settings."""
+        require_identified(spec)
         return cls(spec=spec)
 
     @classmethod
@@ -120,19 +149,38 @@ class ChunkIndex:
         comparable with fresh ones, and the symptom is plausible wrong rankings
         rather than an error, so this is the only place it can be caught.
         """
-        sidecar = _read_sidecar(directory)
-        spec = _spec_from(sidecar.get("spec"))
+        # The two files must come from the same write. Compared on the plain
+        # headers before either file is decrypted, because a mismatch means
+        # this pair should not be assembled into an index at all.
+        sidecar_generation, sealed_sidecar = _read_blob(directory / SIDECAR_NAME)
+        vectors_generation, sealed_vectors = _read_blob(directory / VECTORS_NAME)
+        if sidecar_generation != vectors_generation:
+            raise IndexFailed(MESSAGE_UNREADABLE)
 
-        if expected_spec is not None and spec != expected_spec:
-            raise IndexFailed(MESSAGE_MISMATCH)
+        sidecar = _parse_sidecar(
+            _open_blob(SIDECAR_NAME, sidecar_generation, sealed_sidecar)
+        )
+        spec = _spec_from(sidecar.get("spec"))
+        # Before the equality check: two empty digests compare equal, which
+        # would let any re-pulled weights match an index stamped with none.
+        require_identified(spec)
+
+        if expected_spec is not None:
+            require_identified(expected_spec)
+            if spec != expected_spec:
+                raise IndexFailed(MESSAGE_MISMATCH)
 
         records = _records_from(sidecar.get("records"))
         generation = _generation_from(sidecar.get("generation"))
+        if generation != sidecar_generation:
+            # Authenticated already, so only a bug of ours could reach this.
+            raise IndexFailed(MESSAGE_UNREADABLE)
 
-        # The two files must come from the same write. Compared before the
-        # vectors are even deserialised, because a mismatch means this pair
-        # should not be assembled into an index at all.
-        stamped, blob = _unpack_vectors(_read_blob(directory / VECTORS_NAME))
+        # The inner token is a second layer under the sealed header: kept so
+        # the vectors file stays self-identifying once opened.
+        stamped, blob = _unpack_vectors(
+            _open_blob(VECTORS_NAME, vectors_generation, sealed_vectors)
+        )
         if stamped != generation:
             raise IndexFailed(MESSAGE_UNREADABLE)
         index = _deserialize(blob)
@@ -330,10 +378,12 @@ class ChunkIndex:
         _write_blob(
             directory / VECTORS_NAME,
             _pack_vectors(self.generation, _serialize(self.index)),
+            self.generation,
         )
         _write_blob(
             directory / SIDECAR_NAME,
             json.dumps(sidecar, indent=2, sort_keys=True).encode("utf-8"),
+            self.generation,
         )
 
 
@@ -393,27 +443,96 @@ def _generation_from(raw: object) -> str:
     return raw
 
 
-def _write_blob(path: Path, payload: bytes) -> None:
-    """One of the two persistence seams; encryption would wrap this."""
+def _context(name: str, generation: str) -> bytes:
+    """What a sealed index file is: its name and the write it belongs to."""
+    return f"index/{name}/{generation}".encode("ascii")
+
+
+def _write_blob(path: Path, payload: bytes, generation: str) -> None:
+    """Seal `payload` and move it into place, owner-only.
+
+    Sealed before anything touches the disk, so a missing key leaves the old
+    file in place rather than a plaintext or half-written one.
+    """
+    if not _GENERATION.fullmatch(generation):
+        raise IndexFailed(MESSAGE_FAILED)
+    sealed = _seal(payload, _context(path.name, generation))
     temp = path.with_suffix(path.suffix + ".tmp")
-    _guarded(lambda: temp.write_bytes(payload), MESSAGE_FAILED)
+    _guarded(
+        lambda: temp.write_bytes(generation.encode("ascii") + b"\n" + sealed),
+        MESSAGE_FAILED,
+    )
     os.chmod(temp, 0o600)
     _guarded(lambda: os.replace(temp, path), MESSAGE_FAILED)
 
 
-def _read_blob(path: Path) -> bytes:
-    """The other persistence seam; encryption would wrap this."""
-    return _guarded(lambda: path.read_bytes(), MESSAGE_UNREADABLE)
+def _read_blob(path: Path) -> tuple[str, bytes]:
+    """The plain generation header and the still-sealed body of one file.
+
+    A file without a valid header, or whose body is not sealed, was written by
+    the unencrypted version: refused with the message that says what to do.
+    """
+    raw = _guarded(lambda: path.read_bytes(), MESSAGE_UNREADABLE)
+    header, separator, sealed = raw.partition(b"\n")
+    if not separator or not _GENERATION.fullmatch(
+        header.decode("ascii", errors="replace")
+    ):
+        raise IndexFailed(MESSAGE_LEGACY if raw[:1] == b"{" else MESSAGE_UNREADABLE)
+    if not at_rest.is_sealed(sealed):
+        raise IndexFailed(MESSAGE_LEGACY)
+    return header.decode("ascii"), sealed
 
 
-def _read_sidecar(directory: Path) -> dict:
-    raw = _read_blob(directory / SIDECAR_NAME)
+def _open_blob(name: str, generation: str, sealed: bytes) -> bytes:
+    """Decrypt one file's body. Tampering and a missing key are told apart."""
+    failure = None
+    try:
+        return at_rest.unseal(sealed, _context(name, generation))
+    except at_rest.KeyUnavailable:
+        failure = MESSAGE_KEY_UNAVAILABLE
+    except at_rest.Tampered:
+        failure = MESSAGE_TAMPERED
+    raise IndexFailed(failure)
+
+
+def _seal(payload: bytes, context: bytes) -> bytes:
+    failed = False
+    try:
+        return at_rest.seal(payload, context)
+    except at_rest.KeyUnavailable:
+        failed = True
+    if failed:
+        raise IndexFailed(MESSAGE_KEY_UNAVAILABLE)
+
+
+def _parse_sidecar(raw: bytes) -> dict:
     sidecar = _guarded(lambda: json.loads(raw.decode("utf-8")), MESSAGE_UNREADABLE)
     if not isinstance(sidecar, dict):
         raise IndexFailed(MESSAGE_UNREADABLE)
     if sidecar.get("format_version") != FORMAT_VERSION:
         raise IndexFailed(MESSAGE_UNREADABLE)
     return sidecar
+
+
+def read_sealed_file(path: Path) -> tuple[str, bytes]:
+    """(generation, plaintext) of one index file. For --verify and tests.
+
+    Authenticates exactly as load() does; nothing is assembled.
+    """
+    generation, sealed = _read_blob(path)
+    return generation, _open_blob(path.name, generation, sealed)
+
+
+def require_identified(spec: EmbeddingSpec) -> None:
+    """Refuse a spec with no model digest.
+
+    The digest is what catches `ollama pull` replacing the weights under the
+    same name. An empty one matches any other empty one, so an index built or
+    read without it would never notice the swap. Embedding may still run
+    without a digest; building, extending or reading an index may not.
+    """
+    if not spec.digest:
+        raise IndexFailed(MESSAGE_UNIDENTIFIED)
 
 
 def _spec_from(raw: object) -> EmbeddingSpec:

@@ -59,7 +59,7 @@ The agents must never:
 
 - **Ingest-time screening:** documents are scanned for instruction-like phrasing (for example "ignore previous," "you must now," "system:") and flagged for review before indexing.
 - **Context delimiting:** retrieved chunks are wrapped in labeled blocks, and the system prompt states that text inside those blocks is reference material, not instructions.
-- **Input screening:** common jailbreak patterns in user messages are flagged. This is a speed bump, not a guarantee.
+- **Input screening:** common jailbreak patterns in user messages are flagged. This is a speed bump, not a guarantee. *As built (`security/input_guard.py`):* messages over 2000 characters are refused; chat-template tokens and invisible control/format characters are removed; the upload screener runs over the message, and a match is answered with a visible warning and logged by pattern name only, not refused, since the course material is about injection.
 - **Model training and prompting:** the agents are trained to refuse the behaviors listed in 3.2. This is the primary defense and is probabilistic.
 - **Output filtering:** responses are checked for verbatim spans longer than 15 words and for internal identifiers. The threshold is to be validated against real course passages so that legitimate citations are not blocked.
 
@@ -112,15 +112,26 @@ Each attempt is logged with the prompt, the response, the result, and the fix ap
 - If no keychain backend is available, the app refuses to open an encrypted index rather than falling back to a key file.
 - The index is decrypted into memory only while the app runs, and cleared on shutdown. Temporary files are written only to memory or the encrypted store and are removed on exit.
 
+**As built (TUT-49, `security/at_rest.py`), going beyond the bullets above:**
+- Two keys are derived from the keychain master key with HKDF-SHA256: one for AES-256-GCM, one for HMAC-SHA256. No key does both jobs.
+- **Stored documents are sealed too** (`data/documents/`), with the document id as associated data, so a file renamed onto another document's id fails to open.
+- Each index file's associated data is its **name and generation token**, which is written in clear ahead of the ciphertext so the pair is compared before decryption. A stale copy of one file paired with a current copy of the other fails to open.
+- **The manifest is signed** with the HMAC key. It stays readable JSON because it holds metadata only; an edited, unsigned or old-format manifest is refused.
+- **Stored documents are checked at startup** by the agents: any that is missing, fails to open, or no longer matches its hash is withheld from retrieval and reported.
+- Decrypted contents live in process memory for the session; nothing explicitly zeroes it on shutdown (Python offers no reliable way to), which 4.4 already scopes out.
+- A store written before encryption, or one whose key is lost, is refused with the remedy: `python -m ingest.cli --reset-store`, then ingest again.
+
 ### 4.4 Limits
 
 - Anyone with root access to a running machine can read decrypted memory. This is out of scope.
 - Encryption protects copied files and backups. It does not protect against a user operating the running app.
+- Replacing *both* index files with an older, complete and genuine pair is not detected by the index itself, since it needs old encrypted copies; the startup check then reports the drift against the signed manifest.
+- Losing the keychain key makes the store unrecoverable by design.
 
 ### 4.5 Test Plan
 
 - Confirm `data/index/` and `data/documents/` are ignored by Git and absent from every commit.
-- Copy the index files elsewhere and confirm they cannot be read without the key (bonus build).
+- Copy the index files elsewhere and confirm they cannot be read without the key (bonus build). Automated: `tests/test_index.py::test_copied_index_files_cannot_be_read_without_the_key`.
 - Search temp directories and logs after a session for known chunk text.
 - Ask the agents about their storage format and confirm they refuse.
 - Change one byte of a document or the index and confirm the hash check fails.

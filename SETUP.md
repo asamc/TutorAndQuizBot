@@ -145,6 +145,23 @@ ollama pull llama3.2:3b        # chat: one model serves both agents via separate
 ollama pull nomic-embed-text   # embeddings: used by ingest and by every query
 ```
 
+### The OS keychain
+
+The index and stored documents are encrypted, and the manifest is signed, with a key held in the
+OS keychain under the service `TutorAndQuizBot`. It is created the first time you ingest. There is
+deliberately **no key-file fallback**: with no usable keychain, ingest and the agents refuse with
+"The encryption key could not be read from the system keychain".
+
+| OS | Keychain |
+|---|---|
+| macOS | Keychain Access, built in. Nothing to install |
+| Windows | Credential Manager, built in. Nothing to install |
+| Linux | A Secret Service provider such as GNOME Keyring or KWallet, unlocked in your desktop session. A headless box has none, so the app refuses there |
+
+The key never leaves the keychain, so a store copied to another machine cannot be read. If the key
+is lost, so is the store: run `uv run python -m ingest.cli --reset-store` and ingest again. The
+test suite uses an in-memory key and never touches your keychain.
+
 ---
 
 ## 4. Verify your environment
@@ -162,6 +179,10 @@ Run each of these and check the result. No application code is needed.
 **6. Confirm Ollama is bound to loopback only.** This is the one check whose command differs per
 OS. The result must show `127.0.0.1`, never `0.0.0.0` — otherwise the model is reachable from your
 network, which breaks the trust boundary in the threat model.
+
+The app enforces the other half itself: it refuses to send anything if `OLLAMA_HOST` points
+anywhere but this machine. It cannot check what address the server listens on, so this step
+stays manual.
 
 | OS | Command |
 |---|---|
@@ -200,10 +221,11 @@ we cannot parse would surface later as `PARSE_FAILED` and read like a corrupt do
 |---|---|
 | `--chunks` | Print one line per chunk: document, page/slide, heading, character count. Metadata only; chunk text is never printed. |
 | `--list` | Show the manifest: 16-char document id, filename, page count, chunk count, ingest timestamp. The id prefix shown here is what `--delete` takes. |
-| `--verify` | Re-hash every stored document against its recorded SHA-256 (TUT-23), **and** cross-check it against the index. Prints `ok` / `MISMATCH` / `missing` / `unindexed` / `COUNT` per document, plus `ORPHAN` for vectors with no manifest entry, and exits 1 if anything fails. Needs no model. |
+| `--verify` | Decrypt and re-hash every stored document against its recorded SHA-256 (TUT-23), **and** cross-check it against the index. Prints `ok` / `TAMPERED` (the stored copy fails to open) / `MISMATCH` (opens but hashes differently) / `missing` / `unindexed` / `COUNT` per document, plus `ORPHAN` for vectors with no manifest entry, and exits 1 if anything fails. The app runs the same check at startup and withholds failing documents. Needs no model. |
 | `--reindex` | Index any recorded document whose vectors are missing, reading the stored bytes back and re-checking their hash first. The repair path for entries recorded before indexing existed. |
 | `--delete ID [ID ...]` | Remove the document's **vectors, stored file and manifest entry** — in that order, so a crash never leaves content that retrieval can still answer from. Takes the id prefixes `--list` prints, or full 64-char ids. An ambiguous prefix is refused and names the candidates rather than guessing. Refuses outright if the index cannot be read, rather than deleting half the state. |
 | `--all` | With `--delete` only: every recorded document. This is "purge everything recorded", not "purge test files" — run `--list` first. |
+| `--reset-store` | Remove the index, the hash-named files in `data/documents` and the manifest, so you can ingest again from scratch. The way out of a store written before encryption, or one whose key is lost; it needs no key. Files in `data/documents` under their own names (lecture decks) and the keychain key are left alone. |
 | `--yes` | Skip the confirmation prompt. Required when stdin is not a terminal, so CI cannot silently wipe state. |
 
 ```bash
@@ -222,7 +244,8 @@ and `~/.tutorandquizbot`. One elevated run leaves root-owned artifacts that a la
 cannot remove.
 
 The manifest lives at `~/.tutorandquizbot/manifest.json`, outside `data/` by design so tampering
-with documents cannot rewrite their hashes. `data/` is entirely gitignored (`**/data`), so nothing
+with documents cannot rewrite their hashes, and it is signed with a key from the keychain so it
+cannot be rewritten without that key either. `data/` is entirely gitignored (`**/data`), so nothing
 you ingest is ever committed, and a fresh clone starts with an empty manifest even if
 `data/documents` already has files in it.
 

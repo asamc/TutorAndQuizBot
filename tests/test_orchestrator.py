@@ -10,7 +10,9 @@ claiming a chunk count while no index existed. So the interesting cases are not
 the happy path but the three ways the manifest and the index can disagree.
 """
 
+import dataclasses
 import hashlib
+import json
 import pathlib
 
 import numpy as np
@@ -18,17 +20,19 @@ import pytest
 
 from ingest import manifest
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, Embedder, EmbeddingFailed, EmbeddingSpec
-from ingest.index import ChunkIndex, IndexFailed
+from ingest.index import MESSAGE_UNIDENTIFIED, ChunkIndex, IndexFailed
 from ingest.model import Outcome, Progress, Result, Stage
 from ingest.parser import MESSAGE_NO_TEXT
 from ingest.pipeline import (
     MESSAGE_REJECTED_CONTENT,
     MESSAGE_REJECTED_SIZE,
     MESSAGE_REJECTED_TYPE,
+    MESSAGE_STORED_TAMPERED,
     ingest_document,
     reindex_pending,
 )
 from ingest.validator import MAX_UPLOAD_BYTES
+from security import at_rest
 
 DIM = 8
 
@@ -345,6 +349,34 @@ def test_an_index_from_a_different_model_is_refused(index_dir):
     }
 
 
+def _undigested(backend: FakeBackend) -> Embedder:
+    """An embedder whose runtime would not report the model's digest."""
+    embedder = Embedder(backend)
+    real = backend.spec
+    backend.spec = lambda: dataclasses.replace(real(), digest="")
+    return embedder
+
+
+def test_no_index_is_built_when_the_model_cannot_be_identified(index_dir):
+    _, result = run(CLEAN, "notes.txt", embedder=_undigested(FakeBackend()), index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == MESSAGE_UNIDENTIFIED
+    assert not ChunkIndex.exists(index_dir)
+    assert manifest.entries() == {}
+
+
+def test_an_existing_index_is_not_extended_by_an_unidentified_model(index_dir):
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    second = CLEAN.replace(b"Integrity", b"Authentication")
+    _, result = run(second, "other.txt", embedder=_undigested(FakeBackend()), index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == MESSAGE_UNIDENTIFIED
+    assert ChunkIndex.load(index_dir).documents() == {
+        manifest.document_id(CLEAN): 1
+    }
+    assert list(manifest.entries()) == [manifest.document_id(CLEAN)]
+
+
 # ---------------------------------------------------------------------------
 # End to end: an ingested document is retrievable and citable
 # ---------------------------------------------------------------------------
@@ -422,22 +454,42 @@ def test_reindex_pending_reports_a_missing_stored_file(index_dir):
     assert "missing" in results[0].message
 
 
-def test_reindex_pending_refuses_a_document_that_changed_since_ingest(index_dir):
-    """TUT-23 on the repair path: tampered bytes must not be indexed."""
-    doc_id = manifest.document_id(CLEAN)
-    stored = manifest.store(CLEAN, "notes.txt")
-    manifest.record(doc_id, "notes.txt", 1, 1)
-    stored.write_bytes(CLEAN.replace(b"Integrity", b"Tampered"))
-
-    results = [
+def _reindex_results(index_dir):
+    return [
         event
         for event in reindex_pending(
             embedder=Embedder(FakeBackend()), index_dir=index_dir
         )
         if isinstance(event, Result)
     ]
+
+
+def test_reindex_pending_refuses_a_document_that_changed_since_ingest(index_dir):
+    """TUT-23 on the repair path: tampered bytes must not be indexed. Here the
+    change was resealed by someone holding the key, so it opens and only the
+    hash check catches it."""
+    doc_id = manifest.document_id(CLEAN)
+    stored = manifest.store(CLEAN, "notes.txt")
+    manifest.record(doc_id, "notes.txt", 1, 1)
+    changed = CLEAN.replace(b"Integrity", b"Tampered")
+    stored.write_bytes(at_rest.seal(changed, f"document/{doc_id}".encode()))
+
+    results = _reindex_results(index_dir)
     assert [r.outcome for r in results] == [Outcome.INDEXING_FAILED]
     assert "changed" in results[0].message
+    assert not ChunkIndex.exists(index_dir)
+
+
+def test_reindex_pending_refuses_a_stored_copy_that_fails_to_open(index_dir):
+    """Without the key, any edit to the sealed file looks like this."""
+    doc_id = manifest.document_id(CLEAN)
+    stored = manifest.store(CLEAN, "notes.txt")
+    manifest.record(doc_id, "notes.txt", 1, 1)
+    stored.write_bytes(CLEAN.replace(b"Integrity", b"Tampered"))
+
+    results = _reindex_results(index_dir)
+    assert [r.outcome for r in results] == [Outcome.INDEXING_FAILED]
+    assert results[0].message == MESSAGE_STORED_TAMPERED
     assert not ChunkIndex.exists(index_dir)
 
 
@@ -706,12 +758,110 @@ def test_verify_reports_vectors_with_no_entry(index_dir):
 
 
 def test_verify_reports_tampered_bytes(index_dir):
+    """Overwritten without the key: the stored copy no longer opens."""
     run(CLEAN, "notes.txt", index_dir=index_dir)
     stored = manifest.stored_path(manifest.document_id(CLEAN))
     stored.write_bytes(CLEAN.replace(b"Integrity", b"Tampered"))
 
     findings = verify(index_dir=index_dir)
+    assert [f.kind for f in findings] == [FindingKind.TAMPERED]
+
+
+def test_verify_reports_a_stored_copy_resealed_with_other_content(index_dir):
+    """Changed by someone holding the key: it opens, and the hash catches it."""
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    doc_id = manifest.document_id(CLEAN)
+    changed = CLEAN.replace(b"Integrity", b"Tampered")
+    manifest.stored_path(doc_id).write_bytes(
+        at_rest.seal(changed, f"document/{doc_id}".encode())
+    )
+    findings = verify(index_dir=index_dir)
     assert [f.kind for f in findings] == [FindingKind.HASH_MISMATCH]
+
+
+def test_a_stored_copy_renamed_onto_another_document_does_not_open(index_dir):
+    """The document id is part of what the seal authenticates."""
+    other = CLEAN.replace(b"Integrity", b"Authentication")
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    run(other, "other.txt", index_dir=index_dir)
+    first = manifest.stored_path(manifest.document_id(CLEAN))
+    second = manifest.stored_path(manifest.document_id(other))
+    first.write_bytes(second.read_bytes())
+
+    kinds = {f.document_name: f.kind for f in verify(index_dir=index_dir)}
+    assert kinds == {"notes.txt": FindingKind.TAMPERED, "other.txt": FindingKind.OK}
+
+
+def test_stored_documents_are_sealed_on_disk(index_dir):
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    doc_id = manifest.document_id(CLEAN)
+    raw = manifest.stored_path(doc_id).read_bytes()
+    assert b"Integrity" not in raw
+    assert manifest.read_stored(doc_id) == CLEAN
+
+
+# ---------------------------------------------------------------------------
+# The signed manifest
+# ---------------------------------------------------------------------------
+
+
+def _manifest_json():
+    return json.loads(manifest.MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def test_an_edited_manifest_entry_is_refused(index_dir):
+    """Rewriting a recorded hash or count used to need only file access."""
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    stored = _manifest_json()
+    entry = next(iter(stored["entries"].values()))
+    entry["chunk_count"] = 99
+    manifest.MANIFEST_PATH.write_text(json.dumps(stored), encoding="utf-8")
+
+    with pytest.raises(manifest.ManifestTampered):
+        manifest.entries()
+    findings = verify(index_dir=index_dir)
+    assert [f.kind for f in findings] == [FindingKind.MANIFEST_UNREADABLE]
+    assert findings[0].detail == manifest.MESSAGE_MANIFEST_TAMPERED
+
+
+def test_a_manifest_signed_with_another_key_is_refused(index_dir):
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    at_rest.set_key_provider(at_rest.StaticKeyProvider())
+    with pytest.raises(manifest.ManifestTampered):
+        manifest.entries()
+
+
+def test_a_manifest_with_its_signature_removed_is_refused(index_dir):
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    stored = _manifest_json()
+    del stored["mac"]
+    manifest.MANIFEST_PATH.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(manifest.ManifestTampered):
+        manifest.entries()
+
+
+def test_an_unsigned_manifest_from_the_old_version_gets_the_reset_message(index_dir):
+    old = {manifest.document_id(CLEAN): {"document_name": "notes.txt"}}
+    manifest.MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
+    manifest.MANIFEST_PATH.write_text(json.dumps(old), encoding="utf-8")
+
+    _, result = run(CLEAN, "notes.txt", index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == manifest.MESSAGE_LEGACY_MANIFEST
+
+
+def test_no_key_refuses_to_ingest_and_stores_nothing(index_dir):
+    class NoKey:
+        def master_key(self):
+            raise at_rest.KeyUnavailable()
+
+    at_rest.set_key_provider(NoKey())
+    _, result = run(CLEAN, "notes.txt", index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == at_rest.MESSAGE_KEY_UNAVAILABLE
+    assert not ChunkIndex.exists(index_dir)
+    assert not manifest.MANIFEST_PATH.exists()
+    assert not manifest.DOCUMENT_DIR.exists() or not any(manifest.DOCUMENT_DIR.iterdir())
 
 
 def test_verify_reports_missing_bytes(index_dir):

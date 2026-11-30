@@ -31,10 +31,17 @@ from pathlib import Path
 
 from ingest import chunker, manifest, screener
 from ingest.embedder import Embedder, EmbeddingFailed
-from ingest.index import INDEX_DIR, MESSAGE_MISMATCH, ChunkIndex, IndexFailed
+from ingest.index import (
+    INDEX_DIR,
+    MESSAGE_MISMATCH,
+    ChunkIndex,
+    IndexFailed,
+    require_identified,
+)
 from ingest.model import Flag, Outcome, PageRecord, Progress, Result, Stage
 from ingest.parser import ParseFailed, parse
 from ingest.validator import ACCEPTED_SUFFIXES, MAX_UPLOAD_BYTES, validate
+from security import at_rest
 
 # The validator returns an Outcome and no words; what to say about a refusal is
 # specified per outcome in docs/ingest-interface.md 5.
@@ -58,6 +65,10 @@ MESSAGE_MANIFEST_UNREADABLE = (
 MESSAGE_RECORD_FAILED = (
     "The document could not be saved. Check free space and permissions, then "
     "try again."
+)
+MESSAGE_STORED_TAMPERED = (
+    "The stored copy of this document failed its integrity check, so it was "
+    "not indexed. Run --verify."
 )
 MESSAGE_ROLLBACK_FAILED = (
     "The document could not be saved, and the search index could not be "
@@ -87,6 +98,11 @@ class FindingKind(str, Enum):
 
     OK = "ok"
     MISSING_BYTES = "missing_bytes"
+    # The stored copy does not open under its own id: edited, swapped, or not
+    # sealed. Without the key, this is what any change to it looks like.
+    TAMPERED = "tampered"
+    # It opens but hashes to something else: only someone holding the key
+    # could have resealed it.
     HASH_MISMATCH = "hash_mismatch"
     UNINDEXED = "unindexed"
     COUNT_MISMATCH = "count_mismatch"
@@ -152,6 +168,9 @@ def verify(*, index_dir: Path = INDEX_DIR) -> list[Finding]:
     """
     try:
         known = manifest.entries()
+    except at_rest.AtRestFailed as exc:
+        # Ours, fixed message: tampered, legacy, or no key.
+        return [Finding(kind=FindingKind.MANIFEST_UNREADABLE, detail=str(exc))]
     except Exception:
         # Unbound on purpose: the error carries the manifest path.
         return [
@@ -171,10 +190,12 @@ def verify(*, index_dir: Path = INDEX_DIR) -> list[Finding]:
     for doc_id, entry in sorted(known.items()):
         name = entry["document_name"]
         recorded = entry.get("chunk_count")
-        found = manifest.stored_path(doc_id)
-        if found is None:
+        data, opened = _open_stored(doc_id)
+        if data is None and opened:
             kind = FindingKind.MISSING_BYTES
-        elif not manifest.verify(doc_id, found.read_bytes()):
+        elif data is None:
+            kind = FindingKind.TAMPERED
+        elif not manifest.verify(doc_id, data):
             kind = FindingKind.HASH_MISMATCH
         elif doc_id not in indexed:
             kind = FindingKind.UNINDEXED
@@ -200,6 +221,18 @@ def verify(*, index_dir: Path = INDEX_DIR) -> list[Finding]:
                 )
             )
     return findings
+
+
+def _open_stored(doc_id: str) -> tuple[bytes | None, bool]:
+    """(original bytes, True), (None, True) if none stored, (None, False) if tampered.
+
+    KeyUnavailable is left to propagate: it is not a fact about this document,
+    and entries() has already needed the key to get this far.
+    """
+    try:
+        return manifest.read_stored(doc_id), True
+    except at_rest.Tampered:
+        return None, False
 
 
 def _indexed_documents(index_dir: Path) -> tuple[dict[str, int], str | None]:
@@ -258,8 +291,9 @@ def ingest_document(
     try:
         index = _open_index(index_dir)
         known = manifest.lookup(doc_id)
-    except IndexFailed as exc:
-        # Ours, and its message is a fixed display-safe string.
+    except (IndexFailed, at_rest.AtRestFailed) as exc:
+        # Ours, and its message is a fixed display-safe string: a refused
+        # index, a tampered or legacy manifest, or no keychain key.
         failure = str(exc)
     except Exception:
         # Unbound on purpose: a json or OS error message carries paths.
@@ -330,6 +364,10 @@ def ingest_document(
     try:
         manifest.store(data, filename)
         manifest.record(doc_id, filename, len(pages), len(chunks))
+    except at_rest.AtRestFailed as exc:
+        # Ours: no key to seal or sign with, or the manifest was tampered
+        # with between the lookup above and this write.
+        commit_failure = str(exc)
     except Exception:
         # Unbound for the same reason: OSError carries a path.
         commit_failure = MESSAGE_RECORD_FAILED
@@ -397,6 +435,9 @@ def _prepare_index(
 ) -> ChunkIndex:
     """The index to add to, created, spec-checked, or cleared of an orphan."""
     spec = embedder.spec
+    # Before comparing: an index stamped with no digest would match a live
+    # embedder with none, whatever weights each was built from.
+    require_identified(spec)
     if index is None:
         return ChunkIndex.create(spec)
     if index.spec != spec:
@@ -432,16 +473,19 @@ def reindex_pending(
 
     for doc_id, entry in pending:
         name = entry["document_name"]
-        path = manifest.stored_path(doc_id)
-        if path is None:
+        data, opened = _open_stored(doc_id)
+        if data is None:
             yield Result(
                 outcome=Outcome.INDEXING_FAILED,
                 document_name=name,
-                message="The stored copy of this document is missing.",
+                message=(
+                    "The stored copy of this document is missing."
+                    if opened
+                    else MESSAGE_STORED_TAMPERED
+                ),
             )
             continue
 
-        data = path.read_bytes()
         if not manifest.verify(doc_id, data):
             yield Result(
                 outcome=Outcome.INDEXING_FAILED,
