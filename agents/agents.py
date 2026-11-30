@@ -34,12 +34,11 @@ import os
 from pathlib import Path
 from typing import Iterable
 
-import ollama
-
 from ingest import ingest_document, manifest
 from ingest.embedder import EmbeddingFailed, Embedder, OllamaBackend
 from ingest.index import INDEX_DIR, ChunkIndex, Hit, IndexFailed
 from ingest.model import Result
+from security.ollama_host import MESSAGE_HOST_REFUSED, OllamaHostRefused, ollama_client
 
 # Shown to the user, so they name a remedy, not an internal.
 MESSAGE_CHAT_UNAVAILABLE = (
@@ -70,10 +69,16 @@ def chat(model: str, messages: list[dict[str, str]]) -> str:
     """
     status = None
     unavailable = False
+    refused = False
     failed = False
     try:
-        response = ollama.chat(model=model, messages=messages)
+        # ollama_client() refuses a non-loopback OLLAMA_HOST before any request
+        # is built, so a prompt carrying document text never leaves the machine.
+        response = ollama_client().chat(model=model, messages=messages)
         return response["message"]["content"]
+    except OllamaHostRefused:
+        refused = True
+        failed = True
     except ConnectionError:
         # ollama raises the builtin for a refused loopback connection.
         unavailable = True
@@ -83,6 +88,8 @@ def chat(model: str, messages: list[dict[str, str]]) -> str:
         failed = True
 
     if failed:
+        if refused:
+            raise ChatFailed(MESSAGE_HOST_REFUSED)
         if unavailable:
             raise ChatFailed(MESSAGE_CHAT_UNAVAILABLE)
         if status == 404:

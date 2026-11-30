@@ -1,8 +1,8 @@
 """StudyAssistant end to end: ingest, retrieve, answer, cite.
 
 Runs in CI: embeddings come from the orchestrator tests' FakeBackend, the index
-goes to tmp_path, the manifest is redirected, and ollama.chat is replaced by a
-stub that records what the model was sent. Nothing here needs Ollama.
+goes to tmp_path, the manifest is redirected, and the chat client's .chat is
+replaced by a stub that records what the model was sent. Nothing here needs Ollama.
 
 The point of these tests is the wiring, not the model: that what the user
 uploaded is what gets retrieved and cited, that what the pipeline refused never
@@ -11,6 +11,7 @@ is, and that the index on disk, not the session, is the source of truth.
 
 import dataclasses
 import pathlib
+import types
 
 import pytest
 
@@ -41,7 +42,7 @@ def isolated_paths(tmp_path, monkeypatch):
 
 
 class ChatStub:
-    """Stands in for ollama.chat. Records every call; returns a fixed answer."""
+    """Stands in for Client.chat. Records every call; returns a fixed answer."""
 
     def __init__(self, answer: str = CANNED_ANSWER, fail: Exception | None = None):
         self.answer = answer
@@ -62,8 +63,14 @@ class ChatStub:
 @pytest.fixture
 def chat(monkeypatch):
     stub = ChatStub()
-    monkeypatch.setattr(agents_module.ollama, "chat", stub)
+    use_chat_stub(monkeypatch, stub)
     return stub
+
+
+def use_chat_stub(monkeypatch, stub: ChatStub) -> None:
+    """Replace the checked loopback client with one whose .chat is `stub`."""
+    client = types.SimpleNamespace(chat=stub)
+    monkeypatch.setattr(agents_module, "ollama_client", lambda: client)
 
 
 @pytest.fixture
@@ -281,7 +288,7 @@ class _FakeResponseError(Exception):
     ],
 )
 def test_chat_errors_become_our_own_messages(index_dir, monkeypatch, exc, expected):
-    monkeypatch.setattr(agents_module.ollama, "chat", ChatStub(fail=exc))
+    use_chat_stub(monkeypatch, ChatStub(fail=exc))
     with pytest.raises(ChatFailed) as excinfo:
         make_assistant(index_dir).ask_tutor("what is integrity?")
     assert str(excinfo.value) == expected
@@ -291,3 +298,27 @@ def test_chat_errors_become_our_own_messages(index_dir, monkeypatch, exc, expect
 def test_an_empty_tutor_question_is_refused(index_dir):
     with pytest.raises(ValueError):
         make_assistant(index_dir).ask_tutor("   ")
+
+
+# ---------------------------------------------------------------------------
+# OLLAMA_HOST: prompts carry document text, so they must not leave the machine
+# ---------------------------------------------------------------------------
+
+
+def test_a_remote_ollama_host_is_refused_before_any_client_exists(index_dir, monkeypatch):
+    """No stub here: this goes through the real ollama_client()."""
+    import ollama
+
+    from security import ollama_host
+
+    built = []
+    monkeypatch.setattr(ollama, "Client", lambda *a, **k: built.append(k))
+    ollama_host._client_for.cache_clear()
+    monkeypatch.setenv("OLLAMA_HOST", "192.168.1.5:11434")
+
+    with pytest.raises(ChatFailed) as excinfo:
+        make_assistant(index_dir).ask_tutor("what is integrity?")
+    assert str(excinfo.value) == ollama_host.MESSAGE_HOST_REFUSED
+    assert "192.168" not in str(excinfo.value)
+    assert excinfo.value.__context__ is None
+    assert built == [], "a client was constructed for a remote host"

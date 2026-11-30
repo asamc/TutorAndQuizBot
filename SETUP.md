@@ -163,6 +163,10 @@ Run each of these and check the result. No application code is needed.
 OS. The result must show `127.0.0.1`, never `0.0.0.0` — otherwise the model is reachable from your
 network, which breaks the trust boundary in the threat model.
 
+The app enforces the other half itself: it refuses to send anything if `OLLAMA_HOST` points
+anywhere but this machine. It cannot check what address the server listens on, so this step
+stays manual.
+
 | OS | Command |
 |---|---|
 | Linux | `ss -tln \| grep 11434` |

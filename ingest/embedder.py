@@ -30,6 +30,7 @@ from typing import Protocol
 import numpy as np
 
 from ingest.model import Chunk, Progress, Stage
+from security.ollama_host import MESSAGE_HOST_REFUSED, OllamaHostRefused, ollama_client
 
 DEFAULT_MODEL = "nomic-embed-text"
 
@@ -101,6 +102,9 @@ def _runtime_failure(exc: Exception, sends_input: bool) -> EmbeddingFailed:
     Only the type and status code are read; the library's message is dropped.
     Returns rather than raises, so the caller raises outside its except block.
     """
+    if isinstance(exc, OllamaHostRefused):
+        # Ours, raised before any request was built: nothing was sent.
+        return EmbeddingFailed(MESSAGE_HOST_REFUSED)
     if isinstance(exc, ConnectionError):
         # ollama raises the builtin for a refused loopback connection.
         return EmbeddingFailed(MESSAGE_UNAVAILABLE)
@@ -133,12 +137,17 @@ class OllamaBackend:
 
     def __init__(self, model: str = DEFAULT_MODEL, client: object | None = None):
         self.model = model
-        if client is None:
-            import ollama
-
-            client = ollama
-        self._client = client
+        # None means "the checked loopback client", resolved on each use rather
+        # than here, so a refused OLLAMA_HOST surfaces through _guarded as an
+        # EmbeddingFailed instead of crashing whatever constructed the backend.
+        self._given_client = client
         self._spec: EmbeddingSpec | None = None
+
+    @property
+    def _client(self) -> object:
+        if self._given_client is not None:
+            return self._given_client
+        return ollama_client()
 
     def spec(self) -> EmbeddingSpec:
         """The model's declared shape, read from the model and cached.

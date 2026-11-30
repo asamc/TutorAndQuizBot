@@ -133,8 +133,10 @@ Expect slower results on a machine with fewer cores, and faster on Apple Silicon
 
 ## Security Notes
 
-- Nothing reaches the network. Ollama binds to `127.0.0.1` (SETUP.md section 4 shows how to
-  confirm it) and no component makes outbound calls.
+- Nothing reaches the network. Every chat and embedding request goes through
+  `security/ollama_host.py`, which refuses to connect unless `OLLAMA_HOST` is unset, `localhost`
+  or a loopback IP, so a misconfigured host cannot send document text off the machine. The app
+  cannot see which address the Ollama *server* listens on; SETUP.md section 4 checks that by hand.
 - Every upload is validated, then screened for prompt injection, before anything is indexed. A
   flagged document is never stored, so retrieval cannot return it.
 - Document SHA-256 hashes are recorded at ingest. Stored copies are re-hashed only by
