@@ -145,7 +145,10 @@ def delete(doc_id: str) -> tuple[bool, Path | None]:
 def verify(doc_id: str, data: bytes) -> bool:
     """True when `data` still hashes to its recorded digest.
 
-    Called on index load. A mismatch means the document changed since ingest:
-    surface it and do not serve the affected material.
+    Called only by pipeline.verify() (`ingest.cli --verify`) and before
+    reindex_pending() re-ingests a stored copy. Not called on index load or
+    retrieval, so tampering is caught when one of those runs, not when the
+    tampered text is served. A mismatch means the document changed since
+    ingest: surface it and do not serve the affected material.
     """
     return doc_id in entries() and document_id(data) == doc_id
