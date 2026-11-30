@@ -18,6 +18,8 @@ import pytest
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, EmbeddingSpec
 from ingest.index import (
     FORMAT_VERSION,
+    MESSAGE_MISMATCH,
+    MESSAGE_UNIDENTIFIED,
     SIDECAR_NAME,
     VECTORS_NAME,
     ChunkIndex,
@@ -353,6 +355,40 @@ def test_a_spec_mismatch_is_refused(tmp_path, overrides):
     populated().save(tmp_path)
     with pytest.raises(IndexFailed):
         ChunkIndex.load(tmp_path, expected_spec=spec(**overrides))
+
+
+# An empty digest matches any other empty digest, so an index built or read
+# without one would never notice the weights being replaced under the same name.
+
+
+def test_an_index_cannot_be_created_without_a_model_digest():
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.create(spec(digest=""))
+    assert str(excinfo.value) == MESSAGE_UNIDENTIFIED
+
+
+def test_a_stored_index_with_no_digest_is_refused(tmp_path):
+    """A legacy index stamped before this rule, read with or without a spec."""
+    populated().save(tmp_path)
+    path = tmp_path / SIDECAR_NAME
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar["spec"]["digest"] = ""
+    path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    for expected in (None, spec(digest="")):
+        with pytest.raises(IndexFailed) as excinfo:
+            ChunkIndex.load(tmp_path, expected_spec=expected)
+        assert str(excinfo.value) == MESSAGE_UNIDENTIFIED
+
+
+def test_a_live_embedder_with_no_digest_gets_the_accurate_message(tmp_path):
+    """Not "built with different settings": the index is fine, Ollama is not
+    telling us which weights it is serving."""
+    populated().save(tmp_path)
+    with pytest.raises(IndexFailed) as excinfo:
+        ChunkIndex.load(tmp_path, expected_spec=spec(digest=""))
+    assert str(excinfo.value) == MESSAGE_UNIDENTIFIED
+    assert str(excinfo.value) != MESSAGE_MISMATCH
 
 
 def test_a_dimension_change_is_refused(tmp_path):

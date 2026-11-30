@@ -31,7 +31,13 @@ from pathlib import Path
 
 from ingest import chunker, manifest, screener
 from ingest.embedder import Embedder, EmbeddingFailed
-from ingest.index import INDEX_DIR, MESSAGE_MISMATCH, ChunkIndex, IndexFailed
+from ingest.index import (
+    INDEX_DIR,
+    MESSAGE_MISMATCH,
+    ChunkIndex,
+    IndexFailed,
+    require_identified,
+)
 from ingest.model import Flag, Outcome, PageRecord, Progress, Result, Stage
 from ingest.parser import ParseFailed, parse
 from ingest.validator import ACCEPTED_SUFFIXES, MAX_UPLOAD_BYTES, validate
@@ -397,6 +403,9 @@ def _prepare_index(
 ) -> ChunkIndex:
     """The index to add to, created, spec-checked, or cleared of an orphan."""
     spec = embedder.spec
+    # Before comparing: an index stamped with no digest would match a live
+    # embedder with none, whatever weights each was built from.
+    require_identified(spec)
     if index is None:
         return ChunkIndex.create(spec)
     if index.spec != spec:

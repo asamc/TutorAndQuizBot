@@ -62,6 +62,10 @@ MESSAGE_MISMATCH = (
     "The search index was built with different embedding settings and cannot "
     "be used. Rebuild it to continue."
 )
+MESSAGE_UNIDENTIFIED = (
+    "The embedding model could not be identified, so the search index cannot "
+    "be checked. Make sure Ollama is running and try again."
+)
 
 
 class IndexFailed(Exception):
@@ -107,6 +111,7 @@ class ChunkIndex:
     @classmethod
     def create(cls, spec: EmbeddingSpec) -> ChunkIndex:
         """An empty index bound to one embedder's settings."""
+        require_identified(spec)
         return cls(spec=spec)
 
     @classmethod
@@ -122,9 +127,14 @@ class ChunkIndex:
         """
         sidecar = _read_sidecar(directory)
         spec = _spec_from(sidecar.get("spec"))
+        # Before the equality check: two empty digests compare equal, which
+        # would let any re-pulled weights match an index stamped with none.
+        require_identified(spec)
 
-        if expected_spec is not None and spec != expected_spec:
-            raise IndexFailed(MESSAGE_MISMATCH)
+        if expected_spec is not None:
+            require_identified(expected_spec)
+            if spec != expected_spec:
+                raise IndexFailed(MESSAGE_MISMATCH)
 
         records = _records_from(sidecar.get("records"))
         generation = _generation_from(sidecar.get("generation"))
@@ -414,6 +424,18 @@ def _read_sidecar(directory: Path) -> dict:
     if sidecar.get("format_version") != FORMAT_VERSION:
         raise IndexFailed(MESSAGE_UNREADABLE)
     return sidecar
+
+
+def require_identified(spec: EmbeddingSpec) -> None:
+    """Refuse a spec with no model digest.
+
+    The digest is what catches `ollama pull` replacing the weights under the
+    same name. An empty one matches any other empty one, so an index built or
+    read without it would never notice the swap. Embedding may still run
+    without a digest; building, extending or reading an index may not.
+    """
+    if not spec.digest:
+        raise IndexFailed(MESSAGE_UNIDENTIFIED)
 
 
 def _spec_from(raw: object) -> EmbeddingSpec:

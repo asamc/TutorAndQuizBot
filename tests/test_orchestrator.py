@@ -10,6 +10,7 @@ claiming a chunk count while no index existed. So the interesting cases are not
 the happy path but the three ways the manifest and the index can disagree.
 """
 
+import dataclasses
 import hashlib
 import pathlib
 
@@ -18,7 +19,7 @@ import pytest
 
 from ingest import manifest
 from ingest.embedder import DOC_PREFIX, QUERY_PREFIX, Embedder, EmbeddingFailed, EmbeddingSpec
-from ingest.index import ChunkIndex, IndexFailed
+from ingest.index import MESSAGE_UNIDENTIFIED, ChunkIndex, IndexFailed
 from ingest.model import Outcome, Progress, Result, Stage
 from ingest.parser import MESSAGE_NO_TEXT
 from ingest.pipeline import (
@@ -343,6 +344,34 @@ def test_an_index_from_a_different_model_is_refused(index_dir):
     assert ChunkIndex.load(index_dir).documents() == {
         manifest.document_id(CLEAN): 1
     }
+
+
+def _undigested(backend: FakeBackend) -> Embedder:
+    """An embedder whose runtime would not report the model's digest."""
+    embedder = Embedder(backend)
+    real = backend.spec
+    backend.spec = lambda: dataclasses.replace(real(), digest="")
+    return embedder
+
+
+def test_no_index_is_built_when_the_model_cannot_be_identified(index_dir):
+    _, result = run(CLEAN, "notes.txt", embedder=_undigested(FakeBackend()), index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == MESSAGE_UNIDENTIFIED
+    assert not ChunkIndex.exists(index_dir)
+    assert manifest.entries() == {}
+
+
+def test_an_existing_index_is_not_extended_by_an_unidentified_model(index_dir):
+    run(CLEAN, "notes.txt", index_dir=index_dir)
+    second = CLEAN.replace(b"Integrity", b"Authentication")
+    _, result = run(second, "other.txt", embedder=_undigested(FakeBackend()), index_dir=index_dir)
+    assert result.outcome is Outcome.INDEXING_FAILED
+    assert result.message == MESSAGE_UNIDENTIFIED
+    assert ChunkIndex.load(index_dir).documents() == {
+        manifest.document_id(CLEAN): 1
+    }
+    assert list(manifest.entries()) == [manifest.document_id(CLEAN)]
 
 
 # ---------------------------------------------------------------------------

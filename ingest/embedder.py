@@ -76,7 +76,7 @@ class EmbeddingSpec:
     """
 
     model: str
-    digest: str  # "" when the runtime reports none; see OllamaBackend._digest
+    digest: str  # "" when the runtime reports none; index.py then refuses the spec
     dim: int
     context_tokens: int
     doc_prefix: str
@@ -173,7 +173,9 @@ class OllamaBackend:
         """The model's content digest, or "" if the runtime will not say.
 
         Detects an `ollama pull` silently replacing the model under a stored
-        index. Best effort: losing that one check beats refusing to embed.
+        index. Returning "" still lets embedding run, but
+        index.require_identified() refuses to build, extend or read an index
+        under such a spec, since two empty digests would always match.
         """
         try:
             listed = self._client.list()
