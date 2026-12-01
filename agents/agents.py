@@ -99,9 +99,36 @@ def startup_integrity_lines(knowledge: "KnowledgeBase") -> list[str]:
     return [f"[integrity] {failure}"]
 
 
+WITHHELD_NOTICE = (
+    "Note: {count} stored document(s) failed integrity checks and are withheld "
+    "from answers ({names}). Run `python -m ingest.cli --verify` for details."
+)
+# Names beyond this many are summarised, so the notice stays one short line.
+WITHHELD_NAMES_SHOWN = 3
+
+
+def _display_name(finding: Finding) -> str:
+    return finding.document_name or f"(unrecorded {(finding.doc_id or '')[:12]})"
+
+
+def withheld_notice(withheld: list[Finding]) -> str | None:
+    """The line shown above every answer while documents are withheld.
+
+    Names come from the signed manifest, so they are display metadata we can
+    trust; an orphan has none and is shown by a short id.
+    """
+    if not withheld:
+        return None
+    names = [_display_name(finding) for finding in withheld]
+    shown = ", ".join(names[:WITHHELD_NAMES_SHOWN])
+    if len(names) > WITHHELD_NAMES_SHOWN:
+        shown += f" and {len(names) - WITHHELD_NAMES_SHOWN} more"
+    return WITHHELD_NOTICE.format(count=len(names), names=shown)
+
+
 def integrity_line(finding: Finding) -> str:
     """One display line for a withheld document: name, finding, remedy."""
-    name = finding.document_name or f"(unrecorded {(finding.doc_id or '')[:12]})"
+    name = _display_name(finding)
     return (
         f"{name}: {finding.kind.value}, withheld from answers. "
         "Run `python -m ingest.cli --verify` for details."
@@ -221,6 +248,15 @@ class KnowledgeBase:
         """One line per document withheld by the startup check; [] when clean."""
         self._loaded()
         return [integrity_line(finding) for finding in self._withheld]
+
+    def withheld_notice(self) -> str | None:
+        """The per-answer notice, or None when nothing is withheld.
+
+        Reflects the most recent check: at load, which is startup and after
+        every ingest.
+        """
+        self._loaded()
+        return withheld_notice(self._withheld)
 
     def ingest(self, data: bytes, filename: str) -> Result:
         """Run one document through the pipeline; return its final Result.
@@ -343,9 +379,16 @@ class StudyBot:
         answer = chat(self.chat_model, messages)
         self.history.append({"role": "user", "content": question})
         self.history.append({"role": "assistant", "content": answer})
-        # The warning, like the footer, is added for the user and kept out of
-        # history, so the model never sees or learns to produce it.
-        prefix = f"{checked.warning}\n\n" if checked.warning else ""
+        # The notices, like the footer, are added for the user and kept out of
+        # history, so the model never sees or learns to produce them. The
+        # integrity notice comes first: it explains missing citations, and it
+        # repeats on every answer until the store is repaired.
+        notices = [
+            notice
+            for notice in (self.knowledge.withheld_notice(), checked.warning)
+            if notice
+        ]
+        prefix = "".join(f"{notice}\n\n" for notice in notices)
         return prefix + answer + sources_footer(matches)
 
 
